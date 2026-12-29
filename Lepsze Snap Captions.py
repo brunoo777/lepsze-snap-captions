@@ -868,6 +868,39 @@ MAIN_BUTTON = "QPushButton { background-color: #1c1c1f; color: %s; border: 1px s
 DEFAULT_PRESET = "Domyślny"
 
 
+class EventLoop:
+    """Pętla zdarzeń jednego okna.
+
+    Pętla z Resolve (RunLoop) wywraca się na zdarzeniu z okna, którego nie zna, np.
+    pozostawionego przez inny skrypt. Wtedy nowe okno znikało zaraz po otwarciu.
+    """
+    def __init__(self, ui, disp, window):
+        self.ui, self.disp, self.window, self.done = ui, disp, window, False
+
+    def step(self, wait=False):
+        event = self.ui.GetEvent(wait)
+        if event and "window" in event and event["window"] == self.window:
+            self.disp.Dispatch(event)
+        return bool(event)
+
+    def flush(self):
+        """Obsługuje zaległe zdarzenia w trakcie długiej pracy."""
+        while self.step():
+            pass
+
+    def run(self):
+        while not self.done:
+            self.step(True)
+
+    def stop(self, event=None):
+        self.done = True
+
+
+def window_id(prefix):
+    """Inny identyfikator przy każdym otwarciu, żeby nie odbierać zdarzeń poprzedniego okna."""
+    return "%s%d" % (prefix, time.time() * 1000)
+
+
 def open_edit_page(resolve, timeline, wait=5.0):
     """Na stronie Fusion Resolve nie podaje pozycji głowicy, więc pracujemy na stronie Edit."""
     if resolve.GetCurrentPage() != "edit":
@@ -882,6 +915,7 @@ def open_edit_page(resolve, timeline, wait=5.0):
 def show_window(resolve, fusion, bmd):
     ui = fusion.UIManager
     disp = bmd.UIDispatcher(ui)
+    loop = EventLoop(ui, disp, window_id("LSC"))
 
     def line():
         return ui.Label({"StyleSheet": LINE, "MinimumSize": [10, 2], "MaximumSize": [5000, 2], "Weight": 0})
@@ -898,7 +932,7 @@ def show_window(resolve, fusion, bmd):
             ui.ComboBox({"ID": combo, "Weight": 0.92}),
             ui.Button({"ID": refresh, "Text": "↻", "ToolTip": "Odśwież", "MinimumSize": [34, 24], "Weight": 0.08})])
 
-    win = disp.AddWindow({"ID": "LSC", "WindowTitle": NAME, "Geometry": [500, 160, 500, 620]}, [
+    win = disp.AddWindow({"ID": loop.window, "WindowTitle": NAME, "Geometry": [500, 160, 500, 620]}, [
         ui.VGroup({"Spacing": 9}, [
             ui.Label({"Text": "<span style='color:%s'>Lepsze</span> Snap Captions" % ACCENT,
                       "StyleSheet": "font-size: 24px; color: #ffffff;", "Weight": 0}),
@@ -940,7 +974,7 @@ def show_window(resolve, fusion, bmd):
         items["Status"].Text = text
         win.Update()
         win.Repaint()
-        disp.StepLoop() if hasattr(disp, "StepLoop") else None
+        loop.flush()
 
     def fill_combo(name, labels):
         """Wypełnia listę od nowa i zachowuje wybór, jeśli nadal istnieje."""
@@ -1026,9 +1060,6 @@ def show_window(resolve, fusion, bmd):
     def on_fill(ev):
         items["MaxFill"].Enabled = bool(items["Fill"].Checked)
 
-    def on_close(ev):
-        disp.ExitLoop()
-
     def work(button, action):
         items[button].Enabled = False
         try:
@@ -1064,7 +1095,7 @@ def show_window(resolve, fusion, bmd):
     show_options(DEFAULTS)
     refresh()
 
-    win.On.LSC.Close = on_close
+    win.On[loop.window].Close = loop.stop
     win.On.RefreshSubs.Clicked = refresh
     win.On.RefreshStyle.Clicked = refresh
     win.On.Preset.CurrentIndexChanged = on_preset
@@ -1074,7 +1105,7 @@ def show_window(resolve, fusion, bmd):
     win.On.Go.Clicked = on_go
     win.On.Look.Clicked = on_look
     win.Show()
-    disp.RunLoop()
+    loop.run()
     win.Hide()
 
 

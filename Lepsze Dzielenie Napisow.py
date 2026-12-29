@@ -303,11 +303,12 @@ def show_window(resolve, fusion, bmd):
     timeline = project.GetCurrentTimeline() if project else None
     ui = fusion.UIManager
     disp = bmd.UIDispatcher(ui)
+    loop = lsc.EventLoop(ui, disp, lsc.window_id("LDN"))
 
     def row(label, widget):
         return ui.HGroup({"Weight": 0}, [ui.Label({"Text": label, "Weight": 0.35}), widget])
 
-    win = disp.AddWindow({"ID": "LDN", "WindowTitle": NAME, "Geometry": [500, 300, 520, 300]}, [
+    win = disp.AddWindow({"ID": loop.window, "WindowTitle": NAME, "Geometry": [500, 300, 520, 300]}, [
         ui.VGroup({"Spacing": 8}, [
             row("Napisy", ui.ComboBox({"ID": "Subs", "Weight": 0.65})),
             row("Głos", ui.ComboBox({"ID": "Audio", "Weight": 0.65})),
@@ -328,7 +329,7 @@ def show_window(resolve, fusion, bmd):
         items["Status"].Text = text
         win.Update()
         win.Repaint()
-        disp.StepLoop() if hasattr(disp, "StepLoop") else None
+        loop.flush()
 
     if timeline:
         for k in range(1, timeline.GetTrackCount("subtitle") + 1):
@@ -347,9 +348,6 @@ def show_window(resolve, fusion, bmd):
     items["Go"].Enabled = problem is None
     items["Status"].Text = problem or "Oś: %s. Nowe bloczki zastąpią obecne." % timeline.GetName()
 
-    def on_close(ev):
-        disp.ExitLoop()
-
     def on_go(ev):
         items["Go"].Enabled = False
         try:
@@ -364,11 +362,11 @@ def show_window(resolve, fusion, bmd):
         finally:
             items["Go"].Enabled = True
 
-    win.On.LDN.Close = on_close
-    win.On.Close.Clicked = on_close
+    win.On[loop.window].Close = loop.stop
+    win.On.Close.Clicked = loop.stop
     win.On.Go.Clicked = on_go
     win.Show()
-    disp.RunLoop()
+    loop.run()
     win.Hide()
 
 

@@ -541,12 +541,48 @@ class Events:
         self.__dict__[name] = Events()
         return self.__dict__[name]
 
+    def __getitem__(self, name):
+        return getattr(self, name)
+
+
+class Loop(unittest.TestCase):
+    class Resolve:
+        """Zachowuje się jak pętla w Resolve: zdarzenie z nieznanego okna to KeyError."""
+        def __init__(self, events): self.events, self.seen, self.on_event = list(events), [], None
+        def GetEvent(self, wait):
+            if not self.events and wait:
+                raise AssertionError("pętla czeka bez końca")
+            return self.events.pop(0) if self.events else None
+        def Dispatch(self, event):
+            self.seen.append({"moje": event}[event["window"]]["what"])
+            self.on_event(event)
+
+    def test_events_of_other_windows_do_not_close_ours(self):
+        # Regresja: KeyError 'On' w RunLoop zamykał okno zaraz po otwarciu.
+        r = self.Resolve([{"window": "LSC", "what": "Close"}, {"what": "Default"}, {"window": "moje", "what": "Clicked"},
+                          None, {"window": "moje", "what": "Close"}])
+        loop = lsc.EventLoop(r, r, "moje")
+        r.on_event = lambda ev: loop.stop() if ev["what"] == "Close" else None
+        loop.run()
+        self.assertEqual(r.seen, ["Clicked", "Close"])
+
+    def test_flush_handles_waiting_events_and_returns(self):
+        r = self.Resolve([{"window": "obce", "what": "a"}, {"window": "moje", "what": "b"}])
+        r.on_event = lambda ev: None
+        lsc.EventLoop(r, r, "moje").flush()
+        self.assertEqual((r.seen, r.events), (["b"], []))
+
 
 class Window(unittest.TestCase):
     def open(self, timeline, actions, styles=(("wzór", "tytuł"),)):
-        items, on, calls = {}, Events(), []
+        items, on, calls, window = {}, Events(), [], []
 
         class UI:
+            def GetEvent(self, wait):
+                if wait:  # jedyne zdarzenie: użytkownik klika, a potem zamyka okno
+                    actions(items, on, calls)
+                    return {"window": window[0], "who": window[0], "what": "Close"}
+
             def __getattr__(self, kind):
                 def make(attrs, children=()):
                     w = Widget(attrs if isinstance(attrs, dict) else {})
@@ -562,9 +598,10 @@ class Window(unittest.TestCase):
             Repaint = Show = Hide = Update
 
         class Disp:
-            def AddWindow(self, attrs, children): return Win()
-            def RunLoop(self): actions(items, on, calls)
-            def ExitLoop(self): calls.append("exit")
+            def AddWindow(self, attrs, children):
+                window.append(attrs["ID"])
+                return Win()
+            def Dispatch(self, event): on[event["who"]].Close(event)
 
         class Any:
             def __init__(self, **k): self.__dict__.update(k)
@@ -604,11 +641,10 @@ class Window(unittest.TestCase):
             on.Fill.Clicked(None)
             self.assertFalse(items["MaxFill"].Enabled)
             on.Go.Clicked(None)
-            on.LSC.Close(None)
         calls = self.open([t], use)
         self.assertEqual(calls[0][1:5], (t, "tytuł", 1, 2))
         self.assertEqual(calls[0][5], dict(lsc.DEFAULTS, case="upper", punctuation="all", fill_gaps=False))
-        self.assertEqual(calls[1], "exit")
+        self.assertEqual(len(calls), 1)
 
     def test_work_started_on_the_fusion_page_moves_to_edit(self):
         # Regresja: na stronie Fusion GetCurrentTimecode zwraca None.
