@@ -61,7 +61,20 @@ Stary napis zostaje na ekranie, dopóki pierwsze słowo nowego nie jest wyraźni
 - **Preset** zapamiętuje poniższe ustawienia i język. Wpisz nazwę i kliknij **Zapisz**.
 - **Wielkość liter** i **Usuń interpunkcję** zmieniają tekst tytułów, ale nie ścieżkę napisów. Znaki wewnątrz słów, np. „3,5”, zostają.
 - **Wypełniaj przerwy** trzyma napis na ekranie do następnego, jeśli przerwa w transkrypcji nie jest dłuższa niż **Maksymalnie**.
+- **Ważne zdania** pokazuje dwa napisy razem, jeden nad drugim (opis niżej). Domyślnie wyłączone.
 - **↻** wczytuje listy od nowa, także po przejściu na inną oś.
+
+### Ważne zdania w dwóch liniach
+
+Dwa kolejne napisy zostają razem na ekranie. Gdy wchodzi drugi, pierwszy odjeżdża lekko w górę, a drugi w dół. Do wyboru:
+
+- **Bez wyróżniania**,
+- **Tylko pierwsze zdanie**, czyli początek nagrania,
+- **Pierwsze i końce zdań**, czyli także dwa ostatnie napisy każdego zdania, bo tam zwykle pada puenta.
+
+Opcja działa przy generowaniu. Przycisk **Ułóż ważne zdania w obecnych napisach** robi to samo na gotowych napisach, bez zmiany ich tekstu i wyglądu. Końce zdań skrypt poznaje po interpunkcji w tytułach i na ścieżce napisów. Własny animowany węzeł Transform w takiej parze zostaje zastąpiony.
+
+Drugi napis z pary trafia na wyższą ścieżkę. Ruch to zwykły węzeł Transform o nazwie `UkladRuch`, więc można go poprawić na stronie Fusion.
 
 ### Wygląd wszystkich napisów naraz
 
@@ -72,7 +85,7 @@ Strona Fusion otwiera tylko jeden klip naraz, dlatego efekty takie jak Soft Glow
 1. Ustaw głowicę na jednym z wygenerowanych napisów i dodaj efekty na stronie Fusion.
 2. Zostaw na nim głowicę i kliknij **Przenieś wygląd i efekty na wszystkie napisy**.
 
-Pozostałe napisy z tej samej ścieżki dostają całą kompozycję tego napisu. Zachowują swój tekst i czas wejścia słów, ale tracą własne zmiany wyglądu.
+Pozostałe wygenerowane napisy dostają całą kompozycję tego napisu. Zachowują swój tekst i czas wejścia słów, ale tracą własne zmiany wyglądu.
 
 ## Jak to działa
 

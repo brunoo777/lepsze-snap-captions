@@ -504,6 +504,23 @@ class Look(unittest.TestCase):
         self.assertIn("A } dwa", b.got)
         self.assertEqual(b.comps, ["nowa"])
 
+    def test_layout_of_a_pair_stays_with_its_caption(self):
+        out = """,
+		MediaOut1 = Saver {
+			Inputs = {
+				Input = Input {
+					SourceOp = "Template",
+					Source = "Output",
+				}
+			},
+		}"""
+        self.look = lsc.add_move(self.look.replace(self.GLOW, self.GLOW + out), 0.05, 20, 8)
+        plain = self.TEXT % dict(end=50, key=2, glow=0, delay=1500, text="b", font="Arial", extra=out)
+        self.own = plain
+        self.run_copy("00:00:00:29", own=lsc.add_move(plain, -0.05, -2, 8))
+        self.assertEqual(lsc.read_move(self.items[1].got), (-0.05, -2, 8))
+        self.assertIsNone(lsc.read_move(self.items[2].got))
+
     def test_problem_with_one_caption_changes_nothing(self):
         with self.assertRaises(lsc.CaptionError):
             self.run_copy("00:00:00:29", own=self.own.replace("Fade", "Move"))
@@ -516,6 +533,190 @@ class Look(unittest.TestCase):
     def test_locked_track_is_refused(self):
         with self.assertRaisesRegex(lsc.CaptionError, "zablokowana"):
             self.run_copy("00:00:00:05", locked=True)
+
+
+class Important(unittest.TestCase):
+    """Ważne zdania: dwa napisy razem na ekranie, górny odjeżdża w górę, dolny w dół."""
+    COMP = """Composition {
+	Tools = {
+		Template = TextPlus {
+			Inputs = {
+				Size = Input { Value = 0.1, },
+				StyledText = Input {
+					SourceOp = "Follower1",
+					Source = "StyledText",
+				},
+			},
+		},%s
+		Glow = ofx.com.firma.Glow {
+			Inputs = {
+				Source = Input {
+					SourceOp = "%s",
+					Source = "Output",
+				},
+			},
+		},
+		MediaOut1 = Saver {
+			Inputs = {
+				Index = Input { Value = "0", },
+				Input = Input {
+					SourceOp = "Glow",
+					Source = "Output",
+				}
+			},
+		}
+	},
+}"""
+    BY_HAND = """
+		Transform1 = Transform {
+			Inputs = {
+				Center = Input {
+					SourceOp = "Path2",
+					Source = "Position",
+				},
+				Input = Input {
+					SourceOp = "Template",
+					Source = "Output",
+				}
+			},
+		},
+		Path2 = PolyPath {
+			Inputs = {
+				Displacement = Input {
+					SourceOp = "Path2Displacement",
+					Source = "Value",
+				},
+			},
+		},
+		Path2Displacement = BezierSpline {
+			KeyFrames = {
+				[25] = { 0 }
+			}
+		},"""
+
+    def pairs(self, mode, *texts):
+        return lsc.important_pairs([{"text": t} for t in texts], mode)
+
+    def test_which_sentences_are_important(self):
+        texts = ["Cały czas montujesz", "swoje rolki,", "a ostatecznie", "i tak wygląda", "to amatorsko.",
+                 "Sam zobacz.", "Chcesz np.", "taką ofertę?"]
+        self.assertEqual(self.pairs("none", *texts), [])
+        self.assertEqual(self.pairs("first", *texts), [(0, 1)])
+        self.assertEqual(self.pairs("auto", *texts), [(0, 1), (3, 4), (6, 7)])
+
+    def test_pairs_never_share_a_caption_or_join_two_clauses(self):
+        self.assertEqual(self.pairs("auto", "Raz dwa", "trzy", "cztery."), [(0, 1)])
+        self.assertEqual(self.pairs("auto", "Skoro tak,", "to dobrze."), [])
+        self.assertEqual(self.pairs("auto", "Długi\nnapis", "i koniec."), [])
+        self.assertEqual(self.pairs("auto", "Sam."), [])
+
+    def group(self, text, start=0, end=60):
+        return {"text": text, "words": lsc.split_words(text), "start": start, "end": end}
+
+    def test_long_opening_is_split_into_two_lines(self):
+        for text in ("Cały czas\nmontujesz rolki,", "Cały czas montujesz rolki,"):
+            gs = [self.group(text), self.group("dalej.", 60, 90)]
+            lsc.split_important(gs, "first")
+            self.assertEqual([g["text"] for g in gs], ["Cały czas", "montujesz rolki,", "dalej."])
+            self.assertEqual((gs[0]["start"], gs[0]["end"], gs[1]["end"]), (0, gs[1]["start"], 60))
+            self.assertEqual(lsc.important_pairs(gs, "first"), [(0, 1)])
+            self.assertEqual(gs[1]["words"], [(0, "montujesz"), (10, "rolki,")])
+
+    def test_nothing_is_split_when_turned_off(self):
+        gs = [self.group("Cały czas\nmontujesz rolki.")]
+        lsc.split_important(gs, "none")
+        self.assertEqual(len(gs), 1)
+
+    def test_move_can_be_added_read_and_removed(self):
+        plain = self.COMP % ("", "Template")
+        moved = lsc.add_move(plain, 0.04, 25, 8)
+        shift, start, length = lsc.read_move(moved)
+        self.assertAlmostEqual(shift, 0.04)
+        self.assertEqual((start, length), (25, 8))
+        # Regresja: Resolve zmienia nazwy krzywych, a ruch i tak trzeba rozpoznać.
+        renamed = moved.replace(lsc.MOVE_CURVE, "Krzywa7").replace(lsc.MOVE_PATH, "Sciezka7")
+        self.assertEqual(lsc.read_move(renamed), lsc.read_move(moved))
+        self.assertEqual("".join(lsc.remove_moves(renamed, ours_only=True).split()), "".join(plain.split()))
+        found = lsc.entries(moved[slice(*lsc.tools_block(moved))], r"[\w.]+")
+        self.assertEqual(len(found), 6)
+        back = lsc.remove_moves(moved, ours_only=True)
+        self.assertEqual("".join(back.split()), "".join(plain.split()))
+        self.assertIsNone(lsc.read_move(plain))
+
+    def test_move_made_by_hand_is_replaced_only_on_demand(self):
+        hand = self.COMP % (self.BY_HAND, "Transform1")
+        self.assertEqual(lsc.remove_moves(hand, ours_only=True), hand)
+        self.assertEqual("".join(lsc.remove_moves(hand).split()), "".join((self.COMP % ("", "Template")).split()))
+
+    def test_line_height_follows_the_font_and_the_frame(self):
+        plain = self.COMP % ("", "Template")
+        self.assertAlmostEqual(lsc.line_height(plain, 3840, 2160), 0.058 * 16 / 9)
+        self.assertAlmostEqual(lsc.line_height(plain, 1080, 1920), 0.058 * 9 / 16)
+
+    def run_arrange(self, captions, mode="auto"):
+        test = self
+
+        class Item:
+            def __init__(self, start, end, text): self.a, self.b, self.text, self.comp = start, end, text, test.COMP % ("", "Template")
+            def GetStart(self): return self.a
+            def GetEnd(self): return self.b
+            def SetEnd(self, v): self.b = v; return True
+            def SetPosition(self, p):
+                for items in tracks.values():
+                    if self in items:
+                        items.remove(self)
+                tracks[p["trackIndex"]].append(self)
+                return True
+            def GetFusionCompNameList(self): return ["a"]
+            def GetFusionCompCount(self): return 1
+            def ExportFusionComp(self, path, i):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(self.comp)
+                return True
+            def ImportFusionComp(self, path):
+                with open(path, encoding="utf-8") as f:
+                    self.comp = f.read()
+                return True
+
+        tracks = {1: [], 2: []}
+
+        class Timeline(FakeTimeline):
+            def GetTrackCount(self, kind): return len(tracks)
+            def GetItemListInTrack(self, kind, n): return list(tracks[n])
+            def GetIsTrackLocked(self, kind, n): return False
+            def SetTrackName(self, *a): return True
+            def AddTrack(self, kind): tracks[len(tracks) + 1] = []; return True
+
+        made = []
+        for track, start, end, text in captions:
+            item = Item(start, end, text)
+            tracks[track].append(item)
+            made.append({"item": item, "track": track, "text": text})
+        t = Timeline(30)
+        t.settings.update(timelineResolutionWidth="3840", timelineResolutionHeight="2160")
+        lsc.arrange(t, made, mode, lambda m: None)
+        return made, tracks
+
+    def test_pair_stands_together_and_moves_apart(self):
+        made, tracks = self.run_arrange([(2, 0, 30, "Cały czas"), (2, 30, 50, "montujesz,"), (2, 50, 70, "dalej")])
+        a, b, c = [m["item"] for m in made]
+        self.assertEqual([(i.a, i.b) for i in (a, b, c)], [(0, 50), (30, 50), (50, 70)])
+        self.assertEqual((tracks[2], tracks[3]), ([a, c], [b]))
+        up, down = lsc.read_move(a.comp), lsc.read_move(b.comp)
+        self.assertAlmostEqual(up[0], 0.029 * 16 / 9)
+        self.assertAlmostEqual(down[0], -0.029 * 16 / 9)
+        # Oba ruszają w tej samej chwili na osi.
+        self.assertEqual((a.a + up[1], up[2]), (b.a + down[1], down[2]))
+        self.assertIsNone(lsc.read_move(c.comp))
+
+    def test_pair_already_on_two_tracks_stays_there(self):
+        made, tracks = self.run_arrange([(1, 0, 50, "Cały czas"), (2, 30, 50, "montujesz,"), (1, 50, 70, "dalej")])
+        self.assertEqual(len(tracks), 2)
+        self.assertAlmostEqual(lsc.read_move(made[0]["item"].comp)[0], 0.029 * 16 / 9)
+
+    def test_captions_far_apart_are_left_alone(self):
+        made, _ = self.run_arrange([(2, 0, 30, "Cały czas"), (2, 90, 120, "montujesz,")])
+        self.assertEqual([lsc.read_move(m["item"].comp) for m in made], [None, None])
 
 
 class Widget:
@@ -682,6 +883,22 @@ class Window(unittest.TestCase):
         finally:
             lsc.copy_look = original
         self.assertEqual(used, ["B"])
+
+    def test_important_sentences_are_optional(self):
+        used = []
+        original, lsc.arrange_existing = lsc.arrange_existing, lambda p, t, n, mode, log: used.append((n, mode))
+
+        def use(items, on, calls):
+            self.assertEqual(items["Important"].CurrentText, "Bez wyróżniania")
+            items["Important"].CurrentIndex = 2
+            on.Arrange.Clicked(None)
+        try:
+            self.open([self.timeline()], use)
+        finally:
+            lsc.arrange_existing = original
+        self.assertEqual(used, [(1, "auto")])
+        with self.assertRaisesRegex(lsc.CaptionError, "Wybierz"):
+            lsc.arrange_existing(None, None, 1, "none")
 
     def test_presets_can_be_saved_picked_and_deleted(self):
         def use(items, on, calls):

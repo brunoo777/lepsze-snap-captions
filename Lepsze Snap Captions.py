@@ -39,7 +39,9 @@ LANGUAGES = [("Polski", "pl"), ("Angielski", "en"), ("Wykryj sam", "auto")]
 CASES = [("Bez zmian", "none"), ("WIELKIE LITERY", "upper"), ("małe litery", "lower"),
          ("Każde Słowo Wielką", "title")]
 PUNCTUATION = [("Zostaw", "none"), ("Kropki i przecinki", "basic"), ("Cała", "all")]
-DEFAULTS = {"language": "pl", "lead": 4, "case": "none", "punctuation": "none",
+IMPORTANT = [("Bez wyróżniania", "none"), ("Tylko pierwsze zdanie", "first"),
+             ("Pierwsze i końce zdań", "auto")]
+DEFAULTS = {"language": "pl", "lead": 4, "case": "none", "punctuation": "none", "important": "none",
             "fill_gaps": True, "max_fill": 60}
 
 
@@ -381,7 +383,7 @@ def retime(comp_text, splines, words, zone, length):
             for t, _, body in keys:
                 body = re.sub(r"\b([LR]H) = \{ (%s)" % NUM, shift, body)
                 lines.append("\t\t\t\t[%.10g] = { %s }" % (t + offset, body))
-            lines.append(hold % (max(keys[-1][0] + offset, -zone * char + length) + 2, keys[-1][1]))
+            lines.append(hold % (max(keys[-1][0] + offset, -zone * char + max(length, 0.4 * zone)) + 2, keys[-1][1]))
         comp_text = comp_text[:start] + "{\n" + ",\n".join(lines) + "\n\t\t\t}" + comp_text[end:]
     return comp_text
 
@@ -479,6 +481,7 @@ def restyle_text(text, case="none", punctuation="none"):
 def restyle(groups, case, punctuation):
     """Zmienia wygląd tekstu. Liczba słów zostaje, więc ich czasy nadal pasują."""
     for g in groups:
+        g["raw"] = g["text"]  # interpunkcja mówi, gdzie kończą się zdania
         text = restyle_text(g["text"], case, punctuation)
         words = split_words(text)
         if len(words) == len(g["words"]):
@@ -504,7 +507,7 @@ def save_presets(presets, path=PRESETS):
 
 def clean_options(options):
     """Uzupełnia brakujące ustawienia i zamienia błędne na domyślne."""
-    allowed = {"language": LANGUAGES, "case": CASES, "punctuation": PUNCTUATION}
+    allowed = {"language": LANGUAGES, "case": CASES, "punctuation": PUNCTUATION, "important": IMPORTANT}
     limits = {"lead": 30, "max_fill": 600}
     clean = dict(DEFAULTS)
     for key, value in options.items():
@@ -593,6 +596,7 @@ def analyse(timeline, subtitle_track, audio_track, options, hold, log):
     base, end, groups = speech["base"], speech["end"], speech["groups"]
     sound = min(c.GetStart() for c in timeline.GetItemListInTrack("audio", audio_track)
                 if c.GetEnd() > base and c.GetStart() < end)
+    split_important(groups, options["important"])
     plan_titles(groups, speech["times"], base, speech["fps"], options["lead"],
                 max(sound, timeline.GetStartFrame()), hold,
                 options["max_fill"] if options["fill_gaps"] else 0)
@@ -723,7 +727,9 @@ def generate(project, timeline, style, subtitle_track=1, audio_track=1, options=
     hold = frames_until_visible(template, splines)
     groups, guessed = analyse(timeline, subtitle_track, audio_track, options, hold, log)
     track, titles = build(timeline, template, splines, groups, log)
-    editable = make_editable(project, timeline, track, titles, log)
+    captions = [{"item": i, "track": track, "text": g["raw"], "pair": g.get("pair")} for i, g in zip(titles, groups)]
+    arrange(timeline, captions, options["important"], log)
+    editable = refresh_titles(project, timeline, captions, log)
     timeline.SetTrackEnable("subtitle", subtitle_track, False)
     message = "Gotowe: %d napisów w %d s." % (len(groups), time.time() - started)
     if guessed:
@@ -809,49 +815,323 @@ def caption_at_playhead(timeline):
     raise CaptionError("Ustaw głowicę na napisie, którego wygląd chcesz przenieść na pozostałe.")
 
 
+def refresh_titles(project, timeline, captions, log):
+    """make_editable dla napisów leżących na różnych ścieżkach."""
+    done = True
+    for track in sorted({c["track"] for c in captions}):
+        done = make_editable(project, timeline, track, [c["item"] for c in captions if c["track"] == track], log) and done
+    return done
+
+
+def generated_captions(timeline):
+    """Napisy utworzone przez skrypt, ze wszystkich niezablokowanych ścieżek, w kolejności na osi."""
+    found = []
+    for track in range(1, timeline.GetTrackCount("video") + 1):
+        if not timeline.GetIsTrackLocked("video", track):
+            found += [{"item": i, "track": track} for i in timeline.GetItemListInTrack("video", track) or []
+                      if generated(i)]
+    return sorted(found, key=lambda c: c["item"].GetStart())
+
+
+def export_comp(item, folder):
+    path = os.path.join(folder, "napis.comp")
+    if not item.ExportFusionComp(path, 1):
+        raise CaptionError("Nie udało się odczytać napisu.")
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def replace_comp(item, text, folder):
+    """Podmienia kompozycję tytułu. Potem trzeba wywołać make_editable."""
+    path = os.path.join(folder, "nowy.comp")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    before = item.GetFusionCompNameList()
+    if not item.ImportFusionComp(path):
+        raise CaptionError("Resolve przerwał zmianę napisów. Cofnij zmiany (Cmd+Z).")
+    if item.GetFusionCompCount() > 1:
+        for name in before:
+            item.DeleteFusionCompByName(name)
+
+
 def copy_look(project, timeline, log=print):
-    """Przenosi wygląd i efekty Fusion z napisu pod głowicą na resztę napisów z tej ścieżki."""
+    """Przenosi wygląd i efekty Fusion z napisu pod głowicą na wszystkie inne napisy."""
     track, source = caption_at_playhead(timeline)
     if timeline.GetIsTrackLocked("video", track):
         raise CaptionError("Ścieżka V%d jest zablokowana." % track)
-    others = [i for i in timeline.GetItemListInTrack("video", track)
-              if i.GetUniqueId() != source.GetUniqueId() and generated(i)]
+    captions = generated_captions(timeline)
+    others = [c for c in captions if c["item"].GetUniqueId() != source.GetUniqueId()]
     if not others:
-        raise CaptionError("Na tej ścieżce nie ma innych napisów.")
+        raise CaptionError("Na osi nie ma innych napisów.")
     playhead = timeline.GetCurrentTimecode()
     folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
-
-    def read(item):
-        path = os.path.join(folder, "napis.comp")
-        if not item.ExportFusionComp(path, 1):
-            raise CaptionError("Nie udało się odczytać napisu.")
-        with open(path, encoding="utf-8") as f:
-            return f.read()
-
     try:
         follower = find_follower(source.GetFusionCompByIndex(1))
-        splines, look = follower_splines(follower), read(source)
+        splines = follower_splines(follower)
+        look = remove_moves(export_comp(source, folder), ours_only=True)
         # Najpierw wszystkie zapisy, żeby błąd nie zostawił połowy napisów zmienionej.
-        paths = []
-        for n, item in enumerate(others):
-            paths.append(os.path.join(folder, "nowy%d.comp" % n))
-            with open(paths[-1], "w", encoding="utf-8") as f:
-                f.write(dress(look, read(item), follower.Name, splines))
-        for n, (item, path) in enumerate(zip(others, paths)):
+        texts = []
+        for c in others:
+            own = export_comp(c["item"], folder)
+            text, move = dress(look, own, follower.Name, splines), read_move(own)
+            texts.append(add_move(text, *move) if move else text)
+        for n, (c, text) in enumerate(zip(others, texts)):
             log("Zmieniam napis %d z %d…" % (n + 1, len(others)))
-            before = item.GetFusionCompNameList()
-            if not item.ImportFusionComp(path):
-                raise CaptionError("Resolve przerwał na napisie %d z %d. Cofnij zmiany (Cmd+Z)." % (n + 1, len(others)))
-            if item.GetFusionCompCount() > 1:
-                for name in before:
-                    item.DeleteFusionCompByName(name)
-        editable = make_editable(project, timeline, track, [source] + others, log)
+            replace_comp(c["item"], text, folder)
+        editable = refresh_titles(project, timeline, captions, log)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         timeline.SetCurrentTimecode(playhead)
     log("Gotowe: przeniosłem wygląd i efekty na %d napisów.%s" % (
         len(others), "" if editable else " Inspector pokaże ich ustawienia po ponownym otwarciu projektu."))
     return len(others)
+
+
+# --------------------------------------------------- ważne zdania w dwóch liniach
+
+MOVE, MOVE_PATH, MOVE_CURVE = "UkladRuch", "UkladSciezka", "UkladSciezkaDisplacement"
+LINE_HEIGHT = 0.58  # odstęp linii w stosunku do Size * szerokość kadru
+MOVE_TIME = 8 / 30.0  # sekundy
+MOVE_AHEAD = 4  # klatki; górna linia robi miejsce, zanim pojawi się dolna
+
+
+def ends_with(text, marks):
+    return text.rstrip("\"'”’»)] \n").endswith(marks)
+
+
+def ends_sentence(texts, i):
+    if i + 1 == len(texts) or ends_with(texts[i], ("!", "?", "…")):
+        return True
+    # „np.” albo „ul.” nie kończą zdania, jeśli dalej jest mała litera.
+    following = texts[i + 1].lstrip("„\"'( ")[:1]
+    return ends_with(texts[i], (".",)) and not following.islower()
+
+
+def ends_clause(texts, i):
+    return ends_sentence(texts, i) or ends_with(texts[i], (",", ";", ":", "–", "—"))
+
+
+def split_important(groups, mode):
+    """Dzieli długi ważny napis na dwa, żeby każda linia mogła wjechać osobno."""
+    if mode == "none":
+        return
+    texts = [g["text"] for g in groups]
+    for i in range(len(groups) - 1, -1, -1):
+        g = groups[i]
+        opening = i == 0 and ends_clause(texts, 0) and len(g["words"]) >= 3
+        closing = mode == "auto" and ends_sentence(texts, i)
+        cuts = [k for k in range(1, len(g["words"])) if "\n" in g["text"][g["words"][k - 1][0]:g["words"][k][0]]]
+        if not (opening or (cuts and (i == 0 or closing))) or len(cuts) > 1:
+            continue
+        # Bez podziału na linijki tniemy tam, gdzie obie połowy są najbardziej równe.
+        cut = g["words"][cuts[0]][0] if cuts else min(
+            (w[0] for w in g["words"][1:]), key=lambda at: abs(2 * at - len(g["text"])))
+        middle = g["start"] + max(1, (g["end"] - g["start"]) * cut // len(g["text"]))
+        parts = []
+        for text, start, end in ((g["text"][:cut], g["start"], middle), (g["text"][cut:], middle, g["end"])):
+            text = text.strip()
+            parts.append({"text": text, "words": split_words(text), "start": start, "end": end})
+        if sum(len(p["words"]) for p in parts) == len(g["words"]):
+            parts[0]["pair"] = True
+            groups[i:i + 1] = parts
+
+
+def important_pairs(captions, mode):
+    """Numery (i, i + 1) napisów, które mają stać razem na ekranie."""
+    texts = [c["text"] for c in captions]
+    wanted = [i for i, c in enumerate(captions) if c.get("pair")]
+    if mode != "none" and len(texts) > 1 and not ends_clause(texts, 0):
+        wanted.append(0)
+    if mode == "auto":
+        wanted += [i - 1 for i in range(1, len(texts)) if ends_sentence(texts, i) and not ends_clause(texts, i - 1)]
+    pairs, used = [], set()
+    for i in wanted:
+        if i + 1 < len(texts) and not {i, i + 1} & used and "\n" not in texts[i] + texts[i + 1]:
+            pairs.append((i, i + 1))
+            used |= {i, i + 1}
+    return sorted(pairs)
+
+
+def tool_source(block, name):
+    """Nazwa narzędzia podłączonego do wejścia o podanej nazwie."""
+    m = re.search(r'\b%s = Input \{\s*SourceOp = "([^"]+)"' % name, block)
+    return m.group(1) if m else None
+
+
+def remove_moves(comp_text, ours_only=False):
+    """Usuwa węzły Transform z animowaną pozycją i łączy ich sąsiadów. ours_only: tylko dodane przez skrypt."""
+    for name in list(entries(comp_text[slice(*tools_block(comp_text))], "Transform")):
+        if ours_only and name != MOVE:
+            continue
+        a, b = tools_block(comp_text)
+        tools = comp_text[a:b]
+        found = entries(tools, r"[\w.]+")
+        block = tools[slice(*found[name])]
+        path, source = tool_source(block, "Center"), tool_source(block, "Input")
+        if path not in found or not source:
+            continue
+        doomed = [name, path] + re.findall(r'SourceOp = "([^"]+)"', tools[slice(*found[path])])
+        for x in sorted({d for d in doomed if d in found}, key=lambda d: found[d], reverse=True):
+            c, d = found[x]
+            tools = tools[:c] + re.sub(r"^\s*,", "", tools[d:])
+        tools = tools.replace('SourceOp = "%s"' % name, 'SourceOp = "%s"' % source)
+        comp_text = comp_text[:a] + tools + comp_text[b:]
+    return comp_text
+
+
+def add_move(comp_text, shift, start, length):
+    """Dodaje przed wyjściem Transform, który przesuwa napis w pionie o shift (część wysokości kadru)."""
+    a, b = tools_block(comp_text)
+    tools = comp_text[a:b]
+    outputs = [span for name, span in entries(tools, r"[\w.]+").items() if name.startswith("MediaOut")]
+    source = tool_source(tools[slice(*outputs[0])], "Input") if outputs else None
+    if not source:
+        raise CaptionError("Nie znalazłem wyjścia MediaOut w jednym z napisów.")
+    c, d = outputs[0]
+    output = tools[c:d].replace('SourceOp = "%s"' % source, 'SourceOp = "%s"' % MOVE, 1)
+    third = shift / 3.0
+    added = """
+		%s = Transform {
+			Inputs = {
+				Center = Input { SourceOp = "%s", Source = "Position", },
+				Input = Input { SourceOp = "%s", Source = "Output", }
+			},
+			ViewInfo = OperatorInfo { Pos = { 275, 115.5 } },
+		},
+		%s = PolyPath {
+			DrawMode = "InsertAndModify",
+			Inputs = {
+				Displacement = Input { SourceOp = "%s", Source = "Value", },
+				PolyLine = Input {
+					Value = Polyline {
+						Points = {
+							{ Linear = true, LockY = true, X = 0, Y = 0, RX = 0, RY = %.10g },
+							{ Linear = true, LockY = true, X = 0, Y = %.10g, LX = 0, LY = %.10g }
+						}
+					},
+				}
+			},
+		},
+		%s = BezierSpline {
+			SplineColor = { Red = 255, Green = 0, Blue = 255 },
+			KeyFrames = {
+				[%.10g] = { 0, RH = { %.10g, 0 }, Flags = { LockedY = true } },
+				[%.10g] = { 1, LH = { %.10g, 1.004 }, Flags = { LockedY = true } }
+			}
+		},""" % (MOVE, MOVE_PATH, source, MOVE_PATH, MOVE_CURVE, third, shift, -third, MOVE_CURVE,
+                start, start + 0.285 * length, start + length, start - 0.255 * length)
+    return comp_text[:a] + "{" + added + tools[1:c] + output + tools[d:] + comp_text[b:]
+
+
+def read_move(comp_text):
+    """(shift, start, length) ruchu dodanego przez add_move albo None."""
+    found = entries(comp_text[slice(*tools_block(comp_text))], r"[\w.]+")
+    tools = comp_text[slice(*tools_block(comp_text))]
+    # Po połączeniach, bo Resolve sam zmienia nazwy ścieżek i krzywych.
+    path = tool_source(tools[slice(*found[MOVE])], "Center") if MOVE in found else None
+    curve = tool_source(tools[slice(*found[path])], "Displacement") if path in found else None
+    if curve not in found:
+        return None
+    ys = re.findall(r"\bY = (%s)" % NUM, tools[slice(*found[path])])
+    keys = read_keys(spline_block(comp_text, curve)[2])
+    return float(ys[-1]), keys[0][0], keys[-1][0] - keys[0][0]
+
+
+def line_height(comp_text, width, height):
+    """Wysokość jednej linii tekstu jako część wysokości kadru."""
+    a, b = tools_block(comp_text)
+    tools = comp_text[a:b]
+    for name, (c, d) in entries(tools, "TextPlus").items():
+        if tool_source(tools[c:d], "StyledText") and not re.match(r"\w+ = TextPlus \{\s*SourceOp", tools[c:d]):
+            m = re.search(r"\bSize = Input \{ Value = (%s)" % NUM, tools[c:d])
+            return LINE_HEIGHT * float(m.group(1) if m else 0.08) * width / height
+    return LINE_HEIGHT * 0.08 * width / height
+
+
+def upper_track(timeline, above, start, end):
+    """Najniższa ścieżka nad podaną, wolna między klatkami start i end. W razie potrzeby nowa."""
+    for track in range(above + 1, timeline.GetTrackCount("video") + 1):
+        busy = any(i.GetStart() < end and i.GetEnd() > start for i in timeline.GetItemListInTrack("video", track) or [])
+        if not busy and not timeline.GetIsTrackLocked("video", track):
+            return track
+    if not timeline.AddTrack("video"):
+        raise CaptionError("Nie udało się dodać ścieżki wideo.")
+    track = timeline.GetTrackCount("video")
+    timeline.SetTrackName("video", track, NAME)
+    return track
+
+
+def arrange(timeline, captions, mode, log):
+    """Ustawia ważne pary napisów razem na ekranie: pierwszy odjeżdża w górę, drugi w dół.
+
+    Zwraca zmienione napisy. Ich tekst, czas słów i wygląd się nie zmieniają.
+    """
+    fps = timeline_fps(timeline)
+    width, height = (float(timeline.GetSetting("timelineResolution" + side)) for side in ("Width", "Height"))
+    folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
+    changed = []
+    try:
+        jobs = []
+        for i, j in important_pairs(captions, mode):
+            top, bottom = captions[i], captions[j]
+            a, b = top["item"], bottom["item"]
+            # Para musi się stykać, chyba że już stoi razem na dwóch ścieżkach.
+            together = top["track"] != bottom["track"] and a.GetStart() < b.GetStart() < a.GetEnd() <= b.GetEnd()
+            if abs(b.GetStart() - a.GetEnd()) > 2 and not together:
+                continue
+            texts = [remove_moves(export_comp(x, folder)) for x in (a, b)]
+            shift = line_height(texts[0], width, height) / 2
+            start, length = b.GetStart() - a.GetStart() - MOVE_AHEAD, max(2, round(MOVE_TIME * fps))
+            jobs.append((top, bottom, add_move(texts[0], shift, start, length), add_move(texts[1], -shift, -MOVE_AHEAD, length)))
+        for n, (top, bottom, first, second) in enumerate(jobs):
+            log("Układam ważne zdanie %d z %d…" % (n + 1, len(jobs)))
+            a, b = top["item"], bottom["item"]
+            start, end = b.GetStart(), b.GetEnd()
+            if bottom["track"] == top["track"]:
+                track = upper_track(timeline, top["track"], start, end)
+                if not b.SetPosition({"trackIndex": track, "startFrame": start}):
+                    raise CaptionError("Resolve nie przeniósł napisu na wyższą ścieżkę.")
+                bottom["track"] = track
+            if a.GetEnd() != end:
+                a.SetEnd(end)
+            if (a.GetEnd(), b.GetStart(), b.GetEnd()) != (end, start, end):
+                raise CaptionError("Resolve nie ustawił pary napisów. Cofnij zmiany (Cmd+Z).")
+            replace_comp(a, first, folder)
+            replace_comp(b, second, folder)
+            changed += [top, bottom]
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return changed
+
+
+def arrange_existing(project, timeline, subtitle_track, mode, log=print):
+    """Układa ważne zdania w napisach, które już są na osi."""
+    if mode == "none":
+        raise CaptionError("Wybierz najpierw, które zdania są ważne.")
+    captions = generated_captions(timeline)
+    if not captions:
+        raise CaptionError("Na osi nie ma napisów wygenerowanych przez ten skrypt.")
+    subtitles = timeline.GetItemListInTrack("subtitle", subtitle_track) or []
+    for c in captions:
+        # Interpunkcję, której brak w tytule, podpowiada transkrypcja z tego samego miejsca.
+        start = c["item"].GetStart()
+        text = str(find_follower(c["item"].GetFusionCompByIndex(1)).GetInput("Text") or "")
+        near = min(subtitles, key=lambda x: abs(x.GetStart() - start)) if subtitles else None
+        if near and abs(near.GetStart() - start) <= 15 and not ends_with(text, tuple(".,;:!?…–—")):
+            tail = re.search(r"[^\w\s]*$", near.GetName().strip()).group(0)
+            text += tail
+            if near.GetName()[:1].isupper():
+                text = text[:1].upper() + text[1:]
+        c["text"] = text
+    playhead = timeline.GetCurrentTimecode()
+    try:
+        changed = arrange(timeline, captions, mode, log)
+        editable = refresh_titles(project, timeline, changed, log)
+    finally:
+        timeline.SetCurrentTimecode(playhead)
+    log("Gotowe: ułożyłem %d ważnych zdań.%s" % (
+        len(changed) // 2, "" if editable else " Inspector pokaże ich ustawienia po ponownym otwarciu projektu."))
+    return len(changed) // 2
 
 
 # --------------------------------------------------------------------- okno
@@ -932,7 +1212,7 @@ def show_window(resolve, fusion, bmd):
             ui.ComboBox({"ID": combo, "Weight": 0.92}),
             ui.Button({"ID": refresh, "Text": "↻", "ToolTip": "Odśwież", "MinimumSize": [34, 24], "Weight": 0.08})])
 
-    win = disp.AddWindow({"ID": loop.window, "WindowTitle": NAME, "Geometry": [500, 160, 500, 620]}, [
+    win = disp.AddWindow({"ID": loop.window, "WindowTitle": NAME, "Geometry": [500, 130, 500, 690]}, [
         ui.VGroup({"Spacing": 9}, [
             ui.Label({"Text": "<span style='color:%s'>Lepsze</span> Snap Captions" % ACCENT,
                       "StyleSheet": "font-size: 24px; color: #ffffff;", "Weight": 0}),
@@ -957,10 +1237,14 @@ def show_window(resolve, fusion, bmd):
                 ui.SpinBox({"ID": "MaxFill", "Minimum": 0, "Maximum": 600, "Suffix": " kl.", "Weight": 0.3})),
             row("Wyprzedzenie słów",
                 ui.SpinBox({"ID": "Lead", "Minimum": 0, "Maximum": 30, "Suffix": " kl.", "Weight": 0.65})),
+            row("Ważne zdania", ui.ComboBox({"ID": "Important", "Weight": 0.65,
+                                             "ToolTip": "Dwa napisy razem na ekranie, jeden nad drugim"})),
             line(),
             ui.Label({"ID": "Status", "Text": "", "WordWrap": True, "Weight": 1}),
             ui.Button({"ID": "Go", "Text": "GENERUJ NAPISY", "StyleSheet": MAIN_BUTTON,
                        "MinimumSize": [100, 40], "Default": True, "Weight": 0}),
+            ui.Button({"ID": "Arrange", "Text": "Ułóż ważne zdania w obecnych napisach", "StyleSheet": BUTTON,
+                       "ToolTip": "Bez generowania od nowa", "Weight": 0}),
             ui.Button({"ID": "Look", "Text": "Przenieś wygląd i efekty na wszystkie napisy", "StyleSheet": BUTTON,
                        "ToolTip": "Czcionka, kolor i efekty Fusion z napisu pod głowicą", "Weight": 0}),
         ])
@@ -968,7 +1252,8 @@ def show_window(resolve, fusion, bmd):
     items = win.GetItems()
     state = {"timeline": None, "styles": []}
     presets = load_presets()
-    choices = {"language": ("Lang", LANGUAGES), "case": ("Case", CASES), "punctuation": ("Punctuation", PUNCTUATION)}
+    choices = {"language": ("Lang", LANGUAGES), "case": ("Case", CASES), "punctuation": ("Punctuation", PUNCTUATION),
+               "important": ("Important", IMPORTANT)}
 
     def log(text):
         items["Status"].Text = text
@@ -1079,15 +1364,16 @@ def show_window(resolve, fusion, bmd):
                      items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1, read_options(), log)
         work("Go", action)
 
-    def on_look(ev):
-        def action():
+    def on_existing(button, action):
+        """Praca na napisach, które już są na bieżącej osi."""
+        def run():
             project = resolve.GetProjectManager().GetCurrentProject()
             timeline = project.GetCurrentTimeline() if project else None
             if not timeline:
                 raise CaptionError("Najpierw otwórz timeline.")
             open_edit_page(resolve, timeline)
-            copy_look(project, timeline, log)
-        work("Look", action)
+            action(project, timeline)
+        return lambda ev: work(button, run)
 
     for name, values in choices.values():
         fill_combo(name, [label for label, _ in values])
@@ -1103,7 +1389,9 @@ def show_window(resolve, fusion, bmd):
     win.On.Delete.Clicked = on_delete
     win.On.Fill.Clicked = on_fill
     win.On.Go.Clicked = on_go
-    win.On.Look.Clicked = on_look
+    win.On.Look.Clicked = on_existing("Look", lambda project, timeline: copy_look(project, timeline, log))
+    win.On.Arrange.Clicked = on_existing("Arrange", lambda project, timeline: arrange_existing(
+        project, timeline, items["Subs"].CurrentIndex + 1, read_options()["important"], log))
     win.Show()
     loop.run()
     win.Hide()
