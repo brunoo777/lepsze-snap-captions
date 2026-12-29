@@ -695,6 +695,90 @@ def generate(timeline, style, subtitle_track=1, audio_track=1, options=None, log
     return groups
 
 
+# ------------------------------------------------------ wygląd wielu napisów
+
+# To należy do konkretnego napisu albo klipu, a nie do jego wyglądu.
+NOT_LOOK = {"StyledText", "GlobalIn", "GlobalOut", "Width", "Height", "UseFrameFormatSettings", "Depth"}
+
+
+def fixed_inputs(comp_text, tool):
+    """{nazwa: zapis} ustawień narzędzia, które mają stałą wartość (bez animacji i połączeń)."""
+    m = re.search(r"(?m)^\s*%s = TextPlus \{" % re.escape(tool), comp_text)
+    if not m:
+        raise CaptionError("Nie znalazłem tekstu „%s” w tytule." % tool)
+    block = comp_text[m.end() - 1:block_end(comp_text, m.end() - 1)]
+    found, at = {}, 0
+    for m in re.finditer(r'(?:\["([^"]+)"\]|(\w+)) = Input \{', block):
+        if m.start() < at:
+            continue
+        at = block_end(block, m.end() - 1)
+        body = block[m.end():at]
+        if "SourceOp" not in body and "Expression" not in body and "Value" in body:
+            found[m.group(1) or m.group(2)] = " ".join(body.split())
+    return found
+
+
+def main_text(comp):
+    """Narzędzie Text+, którego tekstem steruje Follower. To ono jest widoczne w Inspectorze."""
+    for tool in comp.GetToolList(False, "TextPlus").values():
+        source = tool.StyledText.GetConnectedOutput()
+        if source and source.GetTool().ID == "StyledTextFollower" and not tool.Name.startswith("Instance_"):
+            return tool
+    return None
+
+
+def generated(item):
+    if not item.GetFusionCompCount():
+        return False
+    follower = find_follower(item.GetFusionCompByIndex(1))
+    return bool(follower and (follower.GetInput("Delay") or 0) >= MIN_ZONE)
+
+
+def caption_at_playhead(timeline):
+    now = timeline.GetCurrentTimecode()
+    for track in range(timeline.GetTrackCount("video"), 0, -1):
+        for item in timeline.GetItemListInTrack("video", track) or []:
+            inside = frame_to_timecode(item.GetStart(), timeline) <= now < frame_to_timecode(item.GetEnd(), timeline)
+            if inside and generated(item):
+                return track, item
+    raise CaptionError("Ustaw głowicę na napisie, którego wygląd chcesz przenieść na pozostałe.")
+
+
+def copy_look(timeline, log=print):
+    """Przenosi wygląd tekstu z napisu pod głowicą na resztę napisów z tej samej ścieżki."""
+    track, source = caption_at_playhead(timeline)
+    if timeline.GetIsTrackLocked("video", track):
+        raise CaptionError("Ścieżka V%d jest zablokowana." % track)
+    folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
+
+    def read(item):
+        tool = main_text(item.GetFusionCompByIndex(1))
+        path = os.path.join(folder, "napis.comp")
+        if not tool or not item.ExportFusionComp(path, 1):
+            raise CaptionError("Nie udało się odczytać wyglądu napisu.")
+        with open(path, encoding="utf-8") as f:
+            return tool, fixed_inputs(f.read(), tool.Name)
+
+    try:
+        pattern, look = read(source)
+        others = [i for i in timeline.GetItemListInTrack("video", track)
+                  if i.GetUniqueId() != source.GetUniqueId() and generated(i)]
+        changed = 0
+        for n, item in enumerate(others):
+            log("Zmieniam napis %d z %d…" % (n + 1, len(others)))
+            tool, old = read(item)
+            # Ustawienie zapisane tylko w jednym z napisów ma w drugim wartość domyślną.
+            names = [k for k in sorted(set(look) | set(old)) if k not in NOT_LOOK and look.get(k) != old.get(k)]
+            for name in names:
+                tool.SetInput(name, pattern.GetInput(name))
+            changed += bool(names)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    log("Gotowe: przeniosłem wygląd na %d napisów." % changed if changed
+        else "Wszystkie napisy na tej ścieżce już wyglądają tak samo.")
+    return changed
+
+
 # --------------------------------------------------------------------- okno
 
 ACCENT = "#4fd1a5"
@@ -728,7 +812,7 @@ def show_window(resolve, fusion, bmd):
             ui.ComboBox({"ID": combo, "Weight": 0.92}),
             ui.Button({"ID": refresh, "Text": "↻", "ToolTip": "Odśwież", "MinimumSize": [34, 24], "Weight": 0.08})])
 
-    win = disp.AddWindow({"ID": "LSC", "WindowTitle": NAME, "Geometry": [500, 160, 500, 580]}, [
+    win = disp.AddWindow({"ID": "LSC", "WindowTitle": NAME, "Geometry": [500, 160, 500, 620]}, [
         ui.VGroup({"Spacing": 9}, [
             ui.Label({"Text": "<span style='color:%s'>Lepsze</span> Snap Captions" % ACCENT,
                       "StyleSheet": "font-size: 24px; color: #ffffff;", "Weight": 0}),
@@ -757,6 +841,8 @@ def show_window(resolve, fusion, bmd):
             ui.Label({"ID": "Status", "Text": "", "WordWrap": True, "Weight": 1}),
             ui.Button({"ID": "Go", "Text": "GENERUJ NAPISY", "StyleSheet": MAIN_BUTTON,
                        "MinimumSize": [100, 40], "Default": True, "Weight": 0}),
+            ui.Button({"ID": "Look", "Text": "Przenieś wygląd na wszystkie napisy", "StyleSheet": BUTTON,
+                       "ToolTip": "Czcionka, kolor i rozmiar z napisu pod głowicą", "Weight": 0}),
         ])
     ])
     items = win.GetItems()
@@ -856,18 +942,31 @@ def show_window(resolve, fusion, bmd):
     def on_close(ev):
         disp.ExitLoop()
 
-    def on_go(ev):
-        items["Go"].Enabled = False
+    def work(button, action):
+        items[button].Enabled = False
         try:
-            generate(state["timeline"], state["styles"][items["Style"].CurrentIndex][1],
-                     items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1, read_options(), log)
+            action()
         except CaptionError as e:
             log("Nie wyszło: %s" % e)
         except Exception as e:
             log("Nieoczekiwany błąd: %r" % e)
             raise
         finally:
-            items["Go"].Enabled = True
+            items[button].Enabled = True
+
+    def on_go(ev):
+        work("Go", lambda: generate(
+            state["timeline"], state["styles"][items["Style"].CurrentIndex][1],
+            items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1, read_options(), log))
+
+    def on_look(ev):
+        def action():
+            project = resolve.GetProjectManager().GetCurrentProject()
+            timeline = project.GetCurrentTimeline() if project else None
+            if not timeline:
+                raise CaptionError("Najpierw otwórz timeline.")
+            copy_look(timeline, log)
+        work("Look", action)
 
     for name, values in choices.values():
         fill_combo(name, [label for label, _ in values])
@@ -883,6 +982,7 @@ def show_window(resolve, fusion, bmd):
     win.On.Delete.Clicked = on_delete
     win.On.Fill.Clicked = on_fill
     win.On.Go.Clicked = on_go
+    win.On.Look.Clicked = on_look
     win.Show()
     disp.RunLoop()
     win.Hide()

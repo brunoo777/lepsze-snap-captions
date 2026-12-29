@@ -63,6 +63,15 @@ Stary napis zostaje na ekranie, dopóki pierwsze słowo nowego nie jest wyraźni
 - **Wypełniaj przerwy** trzyma napis na ekranie do następnego, jeśli przerwa w transkrypcji nie jest dłuższa niż **Maksymalnie**.
 - **↻** wczytuje listy od nowa, także po przejściu na inną oś.
 
+### Czcionka i kolor wszystkich napisów naraz
+
+Po zaznaczeniu wielu tytułów Text+ Inspector nie pokazuje ich ustawień. Zamiast tego:
+
+1. Zmień wygląd jednego napisu w Inspectorze.
+2. Zostaw na nim głowicę i kliknij **Przenieś wygląd na wszystkie napisy**.
+
+Skrypt przenosi ustawienia tekstu na wszystkie wygenerowane napisy z tej samej ścieżki. Treść i animacja się nie zmieniają.
+
 ## Jak to działa
 
 Follower ma jeden wspólny Delay liczony na znak. Skrypt ustawia go na bardzo dużą wartość, więc każde słowo czyta krzywe animacji z własnego odcinka czasu. W każdym odcinku leży kopia oryginalnej animacji, przesunięta na moment wejścia tego słowa.

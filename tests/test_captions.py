@@ -406,6 +406,85 @@ class Presets(unittest.TestCase):
         self.assertEqual(lsc.clean_options(bad), lsc.DEFAULTS)
 
 
+class Look(unittest.TestCase):
+    TEXT = """Composition {
+	Tools = {
+		Template = TextPlus {
+			Inputs = {
+				GlobalOut = Input { Value = %(end)d, },
+				StyledText = Input {
+					SourceOp = "Follower1",
+					Source = "StyledText",
+				},
+				Size = Input { Expression = "a", Value = 1, },
+				["Gamut.X"] = Input { Value = 1, },
+				%(look)s
+			},
+		},
+		Instance_Template = TextPlus {
+			Inputs = { Font = Input { Value = "inna", }, },
+		}
+	},
+}"""
+
+    def test_only_fixed_values_of_the_right_tool(self):
+        found = lsc.fixed_inputs(self.TEXT % {"end": 5, "look": 'Font = Input { Value = "A } B", },'}, "Template")
+        self.assertEqual(sorted(found), ["Font", "Gamut.X", "GlobalOut"])
+        self.assertIn("A } B", found["Font"])
+
+    def run_copy(self, playhead, locked=False):
+        look = {"a": {"Font": "Lato", "Red1": 0.5}, "b": {"Font": "Arial", "Size2": 3}, "c": {"Font": "Lato", "Red1": 0.5}}
+        test = self
+
+        class Tool:
+            Name = "Template"
+            def __init__(self, item): self.item, self.set = item, {}
+            def GetInput(self, name): return look[self.item.id].get(name, "domyślne")
+            def SetInput(self, name, value): self.set[name] = value
+
+        class Item:
+            def __init__(self, id, start, end, ours=True):
+                self.id, self.a, self.b, self.ours, self.tool = id, start, end, ours, Tool(self)
+            def GetUniqueId(self): return self.id
+            def GetStart(self): return self.a
+            def GetEnd(self): return self.b
+            def GetFusionCompByIndex(self, i): return self
+            def ExportFusionComp(self, path, i):
+                lines = "".join("%s = Input { Value = %r, }," % kv for kv in look[self.id].items())
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(test.TEXT % {"end": self.b, "look": lines})
+                return True
+
+        items = [Item("a", 0, 30), Item("b", 30, 60), Item("c", 60, 90), Item("wzor", 90, 120, ours=False)]
+
+        class Timeline(FakeTimeline):
+            def GetTrackCount(self, kind): return 1
+            def GetItemListInTrack(self, kind, n): return items
+            def GetIsTrackLocked(self, kind, n): return locked
+            def GetCurrentTimecode(self): return playhead
+
+        saved = lsc.generated, lsc.main_text
+        lsc.generated, lsc.main_text = lambda i: i.ours, lambda c: c.tool
+        try:
+            count = lsc.copy_look(Timeline(30), lambda m: None)
+        finally:
+            lsc.generated, lsc.main_text = saved
+        return count, {i.id: i.tool.set for i in items}
+
+    def test_look_goes_to_other_captions_only(self):
+        count, changes = self.run_copy("00:00:00:29")
+        self.assertEqual(count, 1)  # „c” wygląda już tak samo
+        self.assertEqual(changes, {"a": {}, "b": {"Font": "Lato", "Red1": 0.5, "Size2": "domyślne"}, "c": {}, "wzor": {}})
+
+    def test_playhead_must_be_on_a_generated_caption(self):
+        with self.assertRaisesRegex(lsc.CaptionError, "głowicę"):
+            self.run_copy("00:00:03:05")
+
+    def test_locked_track_is_refused(self):
+        with self.assertRaisesRegex(lsc.CaptionError, "zablokowana"):
+            self.run_copy("00:00:00:05", locked=True)
+
+
 class Widget:
     """Atrapa kontrolki: listy zachowują się jak w Resolve, reszta to zwykłe pola."""
     def __init__(self, attrs):
@@ -496,6 +575,23 @@ class Window(unittest.TestCase):
         self.assertEqual(calls[0][:4], (t, "tytuł", 1, 2))
         self.assertEqual(calls[0][4], dict(lsc.DEFAULTS, case="upper", punctuation="all", fill_gaps=False))
         self.assertEqual(calls[1], "exit")
+
+    def test_look_button_uses_the_current_timeline(self):
+        current, used = [self.timeline("A")], []
+        original, lsc.copy_look = lsc.copy_look, lambda t, log: used.append(t.GetName())
+
+        def use(items, on, calls):
+            current[0] = self.timeline("B")
+            on.Look.Clicked(None)
+            current[0] = None
+            on.Look.Clicked(None)
+            self.assertIn("otwórz timeline", items["Status"].Text)
+            self.assertTrue(items["Look"].Enabled)
+        try:
+            self.open(current, use)
+        finally:
+            lsc.copy_look = original
+        self.assertEqual(used, ["B"])
 
     def test_presets_can_be_saved_picked_and_deleted(self):
         def use(items, on, calls):
