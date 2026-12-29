@@ -31,7 +31,7 @@ cp "Lepsze Snap Captions.py" "$HOME/Library/Application Support/Blackmagic Desig
 3. Wybierz **Workspace > Scripts > Lepsze Snap Captions**.
 4. Wskaż napisy, ścieżkę z głosem i styl, potem kliknij **Generuj napisy**.
 
-Tytuły trafiają na nową ścieżkę wideo. Skrypt nie zmienia innych klipów, tylko wyłącza widoczność ścieżki napisów, żeby tekst się nie dublował.
+Tytuły trafiają na najniższą pustą ścieżkę wideo, nad którą nic nie leży. Jeśli takiej nie ma, skrypt dodaje nową. Skrypt nie zmienia innych klipów, tylko wyłącza widoczność ścieżki napisów, żeby tekst się nie dublował.
 
 **Wyprzedzenie** mówi, o ile klatek wcześniej startuje animacja, żeby słowo było już widoczne w chwili, gdy pada. Jeśli słowa wydają się spóźnione, zwiększ tę liczbę.
 

@@ -256,6 +256,12 @@ class Titles(unittest.TestCase):
         self.assertEqual([(g["in"], g["out"]) for g in gs], [(102, 132), (132, 150), (204, 230)])
         self.assertEqual(gs[0]["frames"], [102, 114])
 
+    def test_titles_do_not_stick_out_before_the_sound(self):
+        # Regresja: blok napisów zaczynał się 2 klatki przed klipem audio.
+        gs = self.groups((115, 130, "raz"), (130, 150, "dwa"))
+        lsc.plan_titles(gs, [17 / 30.0, 1.0], 100, 30.0, 4, floor=115)
+        self.assertEqual([(g["in"], g["out"]) for g in gs], [(115, 126), (126, 150)])
+
     def test_very_fast_captions_keep_at_least_one_frame(self):
         gs = self.groups((0, 2, "a"), (2, 4, "b"), (4, 6, "c"))
         lsc.plan_titles(gs, [0.0, 0.01, 0.02], 0, 30.0, 0)
@@ -269,6 +275,43 @@ class Models(unittest.TestCase):
         self.assertEqual(lsc.dtw_preset("/x/ggml-large-v3-turbo.bin"), "large.v3.turbo")
         self.assertEqual(lsc.dtw_preset("/x/ggml-small-q5_1.bin"), "small")
         self.assertIsNone(lsc.dtw_preset("/x/ggml-silero-v5.bin"))
+
+
+class Styles(unittest.TestCase):
+    def test_generated_captions_are_not_offered_as_styles(self):
+        class Follower:
+            Name = "Follower1"
+            def __init__(self, text, delay): self.values = {"Text": text, "Delay": delay}
+            def GetInput(self, key): return self.values[key]
+
+        class Comp:
+            def __init__(self, f): self.f = f
+            def GetToolList(self, selected, kind): return {1: self.f}
+
+        class Title(FakeClip):
+            def GetFusionCompCount(self): return 1
+            def GetFusionCompByIndex(self, i): return self.media
+
+        class T(FakeTimeline):
+            def GetTrackCount(self, kind): return 1
+
+        titles = [Title(0, 9, media=Comp(Follower("wzór", 1.7))), Title(9, 20, media=Comp(Follower("gotowy", 1000.0)))]
+        self.assertEqual([s[0] for s in lsc.list_styles(T(video=titles))], ["wzór  (V1, 00:00:00:00)"])
+
+
+class FreeTrack(unittest.TestCase):
+    def pick(self, tracks, locked=()):
+        class T:
+            def GetTrackCount(self, kind): return len(tracks)
+            def GetItemListInTrack(self, kind, n): return tracks[n - 1]
+            def GetIsTrackLocked(self, kind, n): return n in locked
+        return lsc.free_track(T())
+
+    def test_lowest_empty_track_with_nothing_above(self):
+        self.assertEqual(self.pick([["x"], []]), 2)
+        self.assertEqual(self.pick([["x"], [], []]), 2)
+        self.assertIsNone(self.pick([["x"], [], ["y"]]))
+        self.assertIsNone(self.pick([["x"], []], locked=(2,)))
 
 
 class BuildSafety(unittest.TestCase):
@@ -289,6 +332,7 @@ class BuildSafety(unittest.TestCase):
 
         class Timeline(FakeTimeline):
             count, items, playhead = 1, [], "00:00:01:00"
+            def GetIsTrackLocked(self, kind, n): return n == 1
             def GetTrackCount(self, kind): return self.count
             def AddTrack(self, kind): self.count += 1; return True
             def DeleteTrack(self, kind, n): self.count -= 1; log.append("track"); return True

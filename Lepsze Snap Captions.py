@@ -31,6 +31,7 @@ RATE = 16000
 HOP = 160  # 10 ms
 AUTOMATIC_ORDER = 7
 BETWEEN_EACH_CHARACTER = 1
+MIN_ZONE = 1000  # najmniejszy Delay, czyli odstęp między odcinkami słów
 
 
 class CaptionError(Exception):
@@ -414,30 +415,32 @@ def subtitle_groups(timeline, track):
 
 
 def list_styles(timeline):
-    """Tytuły Text+ z Followerem, z pominięciem ścieżek utworzonych przez ten skrypt."""
+    """Tytuły Text+ z Followerem, z pominięciem napisów utworzonych przez ten skrypt."""
     styles = []
     for track in range(1, timeline.GetTrackCount("video") + 1):
-        if timeline.GetTrackName("video", track).startswith(NAME):
-            continue
         for item in timeline.GetItemListInTrack("video", track) or []:
             if not item.GetFusionCompCount():
                 continue
             follower = find_follower(item.GetFusionCompByIndex(1))
-            if follower:
+            # Tak duży Delay mają tylko gotowe napisy, a te nie nadają się na wzór.
+            if follower and (follower.GetInput("Delay") or 0) < MIN_ZONE:
                 text = str(follower.GetInput("Text") or "").replace("\n", " ")
                 styles.append(("%s  (V%d, %s)" % (text[:40], track, frame_to_timecode(item.GetStart(), timeline)), item))
     return styles
 
 
-def plan_titles(groups, times, base, fps, lead):
-    """Wylicza początek i koniec każdego tytułu oraz klatkę wejścia każdego słowa."""
+def plan_titles(groups, times, base, fps, lead, floor=0):
+    """Wylicza początek i koniec każdego tytułu oraz klatkę wejścia każdego słowa.
+
+    floor to początek dźwięku: tytuły nie wystają przed niego mimo wyprzedzenia.
+    """
     i = 0
     for g in groups:
         g["frames"] = [int(math.floor(base + t * fps + 0.5)) - lead for t in times[i:i + len(g["words"])]]
         i += len(g["words"])
     previous = None
     for g in groups:
-        g["in"] = max(g["frames"][0], base - lead, 0 if previous is None else previous["in"] + 1)
+        g["in"] = max(g["frames"][0], floor, 0 if previous is None else previous["in"] + 1)
         previous = g
     for n, g in enumerate(groups):
         g["out"] = max(g["end"], g["in"] + 1)
@@ -467,10 +470,20 @@ def analyse(timeline, subtitle_track, audio_track, language, lead, log):
         shutil.rmtree(folder, ignore_errors=True)
     words = [w[1] for g in groups for w in g["words"]]
     times, guessed = align(words, heard, onsets, (end - base) / fps)
-    plan_titles(groups, times, base, fps, lead)
-    for g in groups:
-        g["in"] = max(g["in"], timeline.GetStartFrame())
+    sound = min(c.GetStart() for c in timeline.GetItemListInTrack("audio", audio_track)
+                if c.GetEnd() > base and c.GetStart() < end)
+    plan_titles(groups, times, base, fps, lead, max(sound, timeline.GetStartFrame()))
     return groups, guessed
+
+
+def free_track(timeline):
+    """Najniższa pusta ścieżka wideo, nad którą też nic nie leży, albo None."""
+    free = None
+    for track in range(timeline.GetTrackCount("video"), 0, -1):
+        if timeline.GetItemListInTrack("video", track) or timeline.GetIsTrackLocked("video", track):
+            break
+        free = track
+    return free
 
 
 def build(project, timeline, style, groups, log):
@@ -480,7 +493,7 @@ def build(project, timeline, style, groups, log):
         raise CaptionError("Wybrany tytuł nie ma animacji w modyfikatorze Follower.")
     folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
     playhead = timeline.GetCurrentTimecode()
-    made, track = [], None
+    made, track, old_name = [], free_track(timeline), None
     try:
         path = os.path.join(folder, "styl.comp")
         if not style.ExportFusionComp(path, 1):
@@ -488,14 +501,17 @@ def build(project, timeline, style, groups, log):
         with open(path, encoding="utf-8") as f:
             template = f.read()
         span = key_span(template, splines)
-        if not timeline.AddTrack("video"):
-            raise CaptionError("Nie udało się dodać ścieżki wideo.")
-        track = timeline.GetTrackCount("video")
+        if track:
+            old_name = timeline.GetTrackName("video", track)
+        else:
+            if not timeline.AddTrack("video"):
+                raise CaptionError("Nie udało się dodać ścieżki wideo.")
+            track = timeline.GetTrackCount("video")
         timeline.SetTrackName("video", track, NAME)
         for n, g in enumerate(groups):
             log("Tworzę napis %d z %d…" % (n + 1, len(groups)))
             length = g["out"] - g["in"]
-            zone = int(max(1000, 3 * (length + span)))
+            zone = int(max(MIN_ZONE, 3 * (length + span)))
             words = [(char, max(0, frame - g["in"])) for (char, _), frame in zip(g["words"], g["frames"])]
             path = os.path.join(folder, "napis.comp")
             with open(path, "w", encoding="utf-8") as f:
@@ -522,7 +538,9 @@ def build(project, timeline, style, groups, log):
     except Exception:
         if made:
             timeline.DeleteClips(made, False)
-        if track and not timeline.GetItemListInTrack("video", track):
+        if old_name is not None:
+            timeline.SetTrackName("video", track, old_name)
+        elif track and not timeline.GetItemListInTrack("video", track):
             timeline.DeleteTrack("video", track)
         raise
     finally:
