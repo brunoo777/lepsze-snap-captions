@@ -231,6 +231,22 @@ class Curves(unittest.TestCase):
     def test_span(self):
         self.assertEqual(lsc.key_span(COMP, ["Fade"]), 30)
 
+    def test_word_already_moving_when_the_title_starts(self):
+        keys = self.keys(lsc.retime(COMP, ["Fade"], [(0, -5), (4, 10)], 1000, 50))
+        for frame in range(51):
+            self.assertAlmostEqual(self.value(keys, frame), min(1, (frame + 5) / 30.0), places=6)
+
+    def test_when_a_word_becomes_visible(self):
+        def curve(name, end, handles=("", "")):
+            return '%s = BezierSpline {\nKeyFrames = {\n[0] = { 0%s },\n[%d] = { 1%s }\n}\n}\n' % (
+                name, handles[0], end, handles[1])
+        fast = curve("FollowerOpacity", 30, (", RH = { 10, 0 }", ", LH = { -9.2, 0.97 }"))
+        self.assertEqual(lsc.frames_until_visible(fast, ["FollowerOpacity"]), 5)
+        self.assertEqual(lsc.frames_until_visible(curve("Move", 6), ["Move"]), 3)
+        self.assertEqual(lsc.frames_until_visible(curve("Slow", 90), ["Slow"]), lsc.MAX_HOLD)
+        both = fast + curve("Move", 90)
+        self.assertEqual(lsc.frames_until_visible(both, ["Move", "FollowerOpacity"]), 5)
+
     def test_unknown_curve(self):
         with self.assertRaises(lsc.CaptionError):
             lsc.spline_block(COMP, "Nie ma")
@@ -261,6 +277,33 @@ class Titles(unittest.TestCase):
         gs = self.groups((115, 130, "raz"), (130, 150, "dwa"))
         lsc.plan_titles(gs, [17 / 30.0, 1.0], 100, 30.0, 4, floor=115)
         self.assertEqual([(g["in"], g["out"]) for g in gs], [(115, 126), (126, 150)])
+
+    def test_old_caption_stays_until_the_new_word_is_visible(self):
+        # Regresja: po każdej zamianie napisów ekran był pusty przez kilka klatek.
+        gs = self.groups((100, 130, "raz dwa"), (130, 170, "trzy cztery"))
+        lsc.plan_titles(gs, [0.0, 0.5, 1.0, 1.5], 100, 30.0, 0, hold=5)
+        self.assertEqual([(g["in"], g["out"]) for g in gs], [(100, 135), (135, 170)])
+        self.assertEqual(gs[1]["frames"], [130, 145])  # słowa nadal wchodzą w swoim czasie
+
+    def test_gaps_are_filled_up_to_the_limit(self):
+        def plan(max_fill):
+            gs = self.groups((0, 30, "raz"), (80, 100, "dwa"), (300, 330, "trzy"))
+            lsc.plan_titles(gs, [0.0, 80 / 30.0, 10.0], 0, 30.0, 0, hold=5, max_fill=max_fill)
+            return [(g["in"], g["out"]) for g in gs]
+        self.assertEqual(plan(0), [(0, 30), (80, 100), (300, 330)])
+        self.assertEqual(plan(49), [(0, 30), (80, 100), (300, 330)])
+        self.assertEqual(plan(50), [(0, 85), (85, 100), (300, 330)])
+
+    def test_silence_at_the_start_of_a_touching_caption(self):
+        # Napisy się stykają, ale pierwsze słowo pada dopiero po chwili ciszy.
+        gs = self.groups((0, 30, "raz"), (30, 90, "dwa"))
+        lsc.plan_titles(gs, [0.0, 2.0], 0, 30.0, 0, hold=5)
+        self.assertEqual([(g["in"], g["out"]) for g in gs], [(0, 65), (65, 90)])
+
+    def test_waiting_never_eats_a_short_caption(self):
+        gs = self.groups((0, 10, "a"), (10, 14, "b"), (14, 30, "c"))
+        lsc.plan_titles(gs, [0.0, 10 / 30.0, 14 / 30.0], 0, 30.0, 0, hold=8)
+        self.assertEqual([(g["in"], g["out"]) for g in gs], [(0, 12), (12, 22), (22, 30)])
 
     def test_very_fast_captions_keep_at_least_one_frame(self):
         gs = self.groups((0, 2, "a"), (2, 4, "b"), (4, 6, "c"))
@@ -314,6 +357,184 @@ class FreeTrack(unittest.TestCase):
         self.assertIsNone(self.pick([["x"], []], locked=(2,)))
 
 
+class TextOptions(unittest.TestCase):
+    def test_punctuation(self):
+        text = "„Biało-czerwony” dom, 3,5 metra…\nTak? No – jasne!"
+        self.assertEqual(lsc.restyle_text(text, punctuation="none"), text)
+        self.assertEqual(lsc.restyle_text(text, punctuation="basic"),
+                         "„Biało-czerwony” dom 3,5 metra\nTak? No – jasne!")
+        self.assertEqual(lsc.restyle_text(text, punctuation="all"),
+                         "Biało-czerwony dom 3,5 metra\nTak No jasne")
+        self.assertEqual(lsc.restyle_text("-5 stopni.", punctuation="all"), "-5 stopni")
+
+    def test_case(self):
+        self.assertEqual(lsc.restyle_text("Żółć, „łąka”", "upper"), "ŻÓŁĆ, „ŁĄKA”")
+        self.assertEqual(lsc.restyle_text("ŻÓŁĆ Łąka", "lower"), "żółć łąka")
+        self.assertEqual(lsc.restyle_text("żółć „łąka” iPhone", "title"), "Żółć „Łąka” IPhone")
+
+    def test_word_positions_follow_the_new_text(self):
+        # Pozycja znaku steruje animacją, więc musi pasować do tekstu po zmianach.
+        g = {"text": "„Raz”, – dwa.\nTrzy", "words": lsc.split_words("„Raz”, – dwa.\nTrzy")}
+        for case in [v for _, v in lsc.CASES]:
+            for punctuation in [v for _, v in lsc.PUNCTUATION]:
+                h = dict(g)
+                lsc.restyle([h], case, punctuation)
+                self.assertEqual(len(h["words"]), 3)
+                for start, word in h["words"]:
+                    self.assertEqual(h["text"][start:start + len(word)], word)
+
+
+class Presets(unittest.TestCase):
+    def test_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "nowy folder", "presety.json")
+            mine = dict(lsc.DEFAULTS, case="upper", max_fill=10, fill_gaps=False)
+            lsc.save_presets({"Rolki ąę": mine}, path)
+            self.assertEqual(lsc.load_presets(path), {"Rolki ąę": mine})
+
+    def test_missing_or_broken_file_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "presety.json")
+            self.assertEqual(lsc.load_presets(path), {})
+            for text in ("{", "[]", '{"a": 5}'):
+                with open(path, "w") as f:
+                    f.write(text)
+                self.assertEqual(lsc.load_presets(path), {})
+
+    def test_wrong_values_become_defaults(self):
+        bad = {"case": "x", "lead": -1, "max_fill": "10", "fill_gaps": 1, "language": [], "obcy": 1}
+        self.assertEqual(lsc.clean_options(bad), lsc.DEFAULTS)
+
+
+class Widget:
+    """Atrapa kontrolki: listy zachowują się jak w Resolve, reszta to zwykłe pola."""
+    def __init__(self, attrs):
+        self.labels, self.CurrentIndex, self.typed = [], -1, None
+        self.__dict__.update(attrs)
+
+    def AddItem(self, label):
+        self.labels.append(label)
+        self.CurrentIndex = max(self.CurrentIndex, 0)
+
+    def Clear(self):
+        self.labels, self.CurrentIndex, self.typed = [], -1, None
+
+    @property
+    def CurrentText(self):
+        return self.typed or (self.labels[self.CurrentIndex] if self.CurrentIndex >= 0 else "")
+
+
+class Events:
+    def __getattr__(self, name):
+        self.__dict__[name] = Events()
+        return self.__dict__[name]
+
+
+class Window(unittest.TestCase):
+    def open(self, timeline, actions, styles=(("wzór", "tytuł"),)):
+        items, on, calls = {}, Events(), []
+
+        class UI:
+            def __getattr__(self, kind):
+                def make(attrs, children=()):
+                    w = Widget(attrs if isinstance(attrs, dict) else {})
+                    if "ID" in w.__dict__:
+                        items[w.ID] = w
+                    return w
+                return make
+
+        class Win:
+            On = on
+            def GetItems(self): return items
+            def Update(self): pass
+            Repaint = Show = Hide = Update
+
+        class Disp:
+            def AddWindow(self, attrs, children): return Win()
+            def RunLoop(self): actions(items, on, calls)
+            def ExitLoop(self): calls.append("exit")
+
+        class Any:
+            def __init__(self, **k): self.__dict__.update(k)
+
+        project = Any(GetCurrentTimeline=lambda: timeline[0])
+        resolve = Any(GetProjectManager=lambda: Any(GetCurrentProject=lambda: project))
+        saved = lsc.PRESETS, lsc.list_styles, lsc.generate, lsc.load_presets, lsc.save_presets
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "p.json")
+            lsc.list_styles = lambda t: list(styles)
+            lsc.generate = lambda *a: calls.append(a)
+            lsc.load_presets = lambda: saved[3](path)
+            lsc.save_presets = lambda p: saved[4](p, path)
+            try:
+                lsc.show_window(resolve, Any(UIManager=UI()), Any(UIDispatcher=lambda ui: Disp()))
+            finally:
+                _, lsc.list_styles, lsc.generate, lsc.load_presets, lsc.save_presets = saved
+        return calls
+
+    def timeline(self, name="Oś", subtitles=1):
+        class T:
+            def GetName(self): return name
+            def GetTrackCount(self, kind): return subtitles if kind == "subtitle" else 2
+            def GetTrackName(self, kind, n): return "%s %d" % (kind, n)
+        return T()
+
+    def test_generate_gets_the_chosen_options(self):
+        t = self.timeline()
+
+        def use(items, on, calls):
+            self.assertTrue(items["Go"].Enabled)
+            items["Audio"].CurrentIndex = 1
+            items["Case"].CurrentIndex = 1
+            items["Punctuation"].CurrentIndex = 2
+            items["Fill"].Checked = False
+            on.Fill.Clicked(None)
+            self.assertFalse(items["MaxFill"].Enabled)
+            on.Go.Clicked(None)
+            on.LSC.Close(None)
+        calls = self.open([t], use)
+        self.assertEqual(calls[0][:4], (t, "tytuł", 1, 2))
+        self.assertEqual(calls[0][4], dict(lsc.DEFAULTS, case="upper", punctuation="all", fill_gaps=False))
+        self.assertEqual(calls[1], "exit")
+
+    def test_presets_can_be_saved_picked_and_deleted(self):
+        def use(items, on, calls):
+            on.Save.Clicked(None)  # bez nazwy nic się nie zapisuje
+            self.assertEqual(items["Preset"].labels, ["Domyślny"])
+            items["MaxFill"].Value = 10
+            items["Preset"].typed = " Rolki "
+            on.Save.Clicked(None)
+            self.assertEqual(items["Preset"].labels, ["Domyślny", "Rolki"])
+            items["Preset"].CurrentIndex = 0
+            on.Preset.CurrentIndexChanged(None)
+            self.assertEqual(items["MaxFill"].Value, 60)
+            items["Preset"].CurrentIndex = 1
+            on.Preset.CurrentIndexChanged(None)
+            self.assertEqual(items["MaxFill"].Value, 10)
+            on.Delete.Clicked(None)
+            self.assertEqual(items["Preset"].labels, ["Domyślny"])
+            on.Delete.Clicked(None)  # domyślnego nie da się usunąć
+            self.assertEqual(items["Preset"].labels, ["Domyślny"])
+        self.open([self.timeline()], use)
+
+    def test_refresh_follows_the_current_timeline(self):
+        current = [None]
+
+        def use(items, on, calls):
+            self.assertFalse(items["Go"].Enabled)
+            current[0] = self.timeline(subtitles=0)
+            on.RefreshSubs.Clicked(None)
+            self.assertFalse(items["Go"].Enabled)
+            current[0] = self.timeline("Nowa", subtitles=2)
+            on.RefreshStyle.Clicked(None)
+            self.assertTrue(items["Go"].Enabled)
+            self.assertEqual(items["Status"].Text, "Oś: Nowa")
+            items["Subs"].CurrentIndex = 1
+            on.RefreshSubs.Clicked(None)
+            self.assertEqual(items["Subs"].CurrentIndex, 1)
+        self.open(current, use)
+
+
 class BuildSafety(unittest.TestCase):
     """Gdy coś pójdzie źle w połowie, oś ma wrócić do stanu sprzed uruchomienia."""
 
@@ -349,22 +570,10 @@ class BuildSafety(unittest.TestCase):
                 self.items = []
                 return True
 
-        class Style:
-            def GetFusionCompByIndex(self, i): return None
-            def ExportFusionComp(self, path, i):
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(COMP)
-                return True
-
-        originals = lsc.find_follower, lsc.follower_splines
-        lsc.find_follower, lsc.follower_splines = lambda c: None, lambda f: ["Fade"]
-        try:
-            t = Timeline(30)
-            group = {"text": "a", "words": [(0, "a")], "frames": [10], "in": 10, "out": 20}
-            with self.assertRaisesRegex(lsc.CaptionError, "nie wczytał"):
-                lsc.build(None, t, Style(), [group], lambda s: None)
-        finally:
-            lsc.find_follower, lsc.follower_splines = originals
+        t = Timeline(30)
+        group = {"text": "a", "words": [(0, "a")], "frames": [10], "in": 10, "out": 20}
+        with self.assertRaisesRegex(lsc.CaptionError, "nie wczytał"):
+            lsc.build(t, COMP, ["Fade"], [group], lambda s: None)
         self.assertEqual(log, [("clips", 1, False), "track"])
         self.assertEqual((t.count, t.playhead), (1, "00:00:01:00"))
 

@@ -54,6 +54,15 @@ Tytuły trafiają na najniższą pustą ścieżkę wideo, nad którą nic nie le
 
 **Wyprzedzenie** mówi, o ile klatek wcześniej startuje animacja, żeby słowo było już widoczne w chwili, gdy pada. Jeśli słowa wydają się spóźnione, zwiększ tę liczbę.
 
+Stary napis zostaje na ekranie, dopóki pierwsze słowo nowego nie jest wyraźnie widoczne. Dzięki temu przy zamianie napisów ekran nie jest pusty.
+
+### Opcje
+
+- **Preset** zapamiętuje poniższe ustawienia i język. Wpisz nazwę i kliknij **Zapisz**.
+- **Wielkość liter** i **Usuń interpunkcję** zmieniają tekst tytułów, ale nie ścieżkę napisów. Znaki wewnątrz słów, np. „3,5”, zostają.
+- **Wypełniaj przerwy** trzyma napis na ekranie do następnego, jeśli przerwa w transkrypcji nie jest dłuższa niż **Maksymalnie**.
+- **↻** wczytuje listy od nowa, także po przejściu na inną oś.
+
 ## Jak to działa
 
 Follower ma jeden wspólny Delay liczony na znak. Skrypt ustawia go na bardzo dużą wartość, więc każde słowo czyta krzywe animacji z własnego odcinka czasu. W każdym odcinku leży kopia oryginalnej animacji, przesunięta na moment wejścia tego słowa.

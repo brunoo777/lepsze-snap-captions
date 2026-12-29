@@ -32,6 +32,15 @@ HOP = 160  # 10 ms
 AUTOMATIC_ORDER = 7
 BETWEEN_EACH_CHARACTER = 1
 MIN_ZONE = 1000  # najmniejszy Delay, czyli odstęp między odcinkami słów
+MAX_HOLD = 8  # klatki; najdłuższe czekanie, aż nowe słowo będzie widoczne
+PRESETS = os.path.expanduser("~/Library/Application Support/Lepsze Snap Captions/presety.json")
+
+LANGUAGES = [("Polski", "pl"), ("Angielski", "en"), ("Wykryj sam", "auto")]
+CASES = [("Bez zmian", "none"), ("WIELKIE LITERY", "upper"), ("małe litery", "lower"),
+         ("Każde Słowo Wielką", "title")]
+PUNCTUATION = [("Zostaw", "none"), ("Kropki i przecinki", "basic"), ("Cała", "all")]
+DEFAULTS = {"language": "pl", "lead": 4, "case": "none", "punctuation": "none",
+            "fill_gaps": True, "max_fill": 60}
 
 
 class CaptionError(Exception):
@@ -377,6 +386,32 @@ def retime(comp_text, splines, words, zone, length):
     return comp_text
 
 
+def frames_until_visible(comp_text, splines):
+    """Po ilu klatkach od wejścia słowo jest w połowie widoczne."""
+    slowest = 0
+    for name in [s for s in splines if "opacity" in s.lower()] or splines:
+        keys = read_keys(spline_block(comp_text, name)[2])
+        points = []
+        for (t0, v0, left), (t1, v1, right) in zip(keys, keys[1:]):
+            v0, v1 = float(v0), float(v1)
+            handles = [re.search(r"\b%s = \{ (%s), (%s) \}" % (side, NUM, NUM), body)
+                       for side, body in (("RH", left), ("LH", right))]
+            x1, y1 = map(float, handles[0].groups()) if handles[0] else (t0 + (t1 - t0) / 3.0, v0 + (v1 - v0) / 3.0)
+            x2, y2 = map(float, handles[1].groups()) if handles[1] else (t1 - (t1 - t0) / 3.0, v1 - (v1 - v0) / 3.0)
+            for step in range(101):
+                b = step / 100.0
+                a = 1 - b
+                points.append(tuple(a ** 3 * p + 3 * a * a * b * q + 3 * a * b * b * r + b ** 3 * s
+                                    for p, q, r, s in ((t0, x1, x2, t1), (v0, y1, y2, v1))))
+        if not points:
+            continue
+        first = points[0][1]
+        half = max(abs(v - first) for _, v in points) / 2.0
+        if half:
+            slowest = max(slowest, next(t for t, v in points if abs(v - first) >= half))
+    return min(MAX_HOLD, int(math.ceil(slowest - 1e-6)))
+
+
 def find_follower(comp):
     for tool in (comp.GetToolList(False, "StyledTextFollower") or {}).values():
         return tool
@@ -410,14 +445,76 @@ def subtitle_groups(timeline, track):
     groups = []
     for clip in timeline.GetItemListInTrack("subtitle", track) or []:
         text = clip.GetName().replace("\u2028", "\n").replace("\r", "").strip()
-        words = [(m.start(), m.group(0)) for m in re.finditer(r"\S+", text)]
-        words = [w for w in words if normalize(w[1])]
+        words = split_words(text)
         if words:
             groups.append({"text": text, "words": words,
                            "start": clip.GetStart(), "end": clip.GetEnd()})
     if not groups:
         raise CaptionError("Na tej ścieżce nie ma napisów.")
     return sorted(groups, key=lambda g: g["start"])
+
+
+def split_words(text):
+    """[(nr znaku, słowo)] bez samodzielnych znaków takich jak „–”."""
+    return [(m.start(), m.group(0)) for m in re.finditer(r"\S+", text) if normalize(m.group(0))]
+
+
+def restyle_text(text, case="none", punctuation="none"):
+    marks = {"none": "", "basic": ".,;:…", "all": ".,;:…!?\"'„”“’‘«»()[]–—-"}[punctuation]
+    if marks:
+        # Znak wewnątrz słowa zostaje (3,5, biało-czerwony), minus przed liczbą też.
+        kept = "".join(c for i, c in enumerate(text) if c not in marks
+                       or (0 < i < len(text) - 1 and text[i - 1].isalnum() and text[i + 1].isalnum())
+                       or (c == "-" and text[i + 1:i + 2].isdigit()))
+        text = "\n".join(" ".join(line.split()) for line in kept.split("\n")).strip()
+    if case == "upper":
+        return text.upper()
+    if case == "lower":
+        return text.lower()
+    if case == "title":
+        return re.sub(r"\S+", lambda m: re.sub(r"[^\W_]", lambda c: c.group(0).upper(), m.group(0), count=1), text)
+    return text
+
+
+def restyle(groups, case, punctuation):
+    """Zmienia wygląd tekstu. Liczba słów zostaje, więc ich czasy nadal pasują."""
+    for g in groups:
+        text = restyle_text(g["text"], case, punctuation)
+        words = split_words(text)
+        if len(words) == len(g["words"]):
+            g["text"], g["words"] = text, words
+
+
+def load_presets(path=PRESETS):
+    """Presety z pliku. Uszkodzone wpisy są pomijane, żeby okno zawsze się otworzyło."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return {str(name): clean_options(p) for name, p in data.items() if isinstance(p, dict)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_presets(presets, path=PRESETS):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(presets, f, ensure_ascii=False, indent=2)
+    os.replace(path + ".tmp", path)
+
+
+def clean_options(options):
+    """Uzupełnia brakujące ustawienia i zamienia błędne na domyślne."""
+    allowed = {"language": LANGUAGES, "case": CASES, "punctuation": PUNCTUATION}
+    limits = {"lead": 30, "max_fill": 600}
+    clean = dict(DEFAULTS)
+    for key, value in options.items():
+        if key in allowed and value in [v for _, v in allowed[key]]:
+            clean[key] = value
+        elif key in limits and type(value) is int and 0 <= value <= limits[key]:
+            clean[key] = value
+        elif key == "fill_gaps" and type(value) is bool:
+            clean[key] = value
+    return clean
 
 
 def list_styles(timeline):
@@ -435,26 +532,36 @@ def list_styles(timeline):
     return styles
 
 
-def plan_titles(groups, times, base, fps, lead, floor=0):
+def plan_titles(groups, times, base, fps, lead, floor=0, hold=0, max_fill=0):
     """Wylicza początek i koniec każdego tytułu oraz klatkę wejścia każdego słowa.
 
     floor to początek dźwięku: tytuły nie wystają przed niego mimo wyprzedzenia.
+    hold to liczba klatek, po których nowe słowo jest widoczne. O tyle później
+    następuje zamiana napisów, żeby między nimi ekran nie był pusty. Pierwsze
+    słowo ma wtedy animację już w toku (klatka wejścia leży przed tytułem).
+    max_fill to najdłuższa przerwa między napisami (w klatkach), przez którą
+    poprzedni napis zostaje na ekranie.
     """
     i = 0
     for g in groups:
         g["frames"] = [int(math.floor(base + t * fps + 0.5)) - lead for t in times[i:i + len(g["words"])]]
         i += len(g["words"])
     previous = None
-    for g in groups:
-        g["in"] = max(g["frames"][0], floor, 0 if previous is None else previous["in"] + 1)
-        previous = g
     for n, g in enumerate(groups):
-        g["out"] = max(g["end"], g["in"] + 1)
-        if n + 1 < len(groups):
-            following = groups[n + 1]
-            # Napisy stykające się na osi mają się stykać także po korekcie.
-            if following["start"] - g["end"] <= 2 or g["out"] > following["in"]:
-                g["out"] = following["in"]
+        first = g["frames"][0]
+        # Napisy stykające się na osi mają się stykać zawsze, także po korekcie.
+        joined = previous is not None and (
+            g["start"] - previous["end"] <= max(2, max_fill) or first <= previous["end"])
+        g["in"] = max(first, floor)
+        if joined:
+            following = groups[n + 1]["frames"][0] if n + 1 < len(groups) else g["end"]
+            g["in"] = max(g["in"] + min(hold, max(0, following - first) // 2), previous["in"] + 1)
+        else:
+            g["frames"] = [max(f, g["in"]) for f in g["frames"]]
+        if previous is not None:
+            previous["out"] = g["in"] if joined else max(previous["end"], previous["in"] + 1)
+        previous = g
+    previous["out"] = max(previous["end"], previous["in"] + 1)
 
 
 def listen(timeline, subtitle_track, audio_track, language, log):
@@ -481,12 +588,15 @@ def listen(timeline, subtitle_track, audio_track, language, log):
             "base": base, "end": end, "fps": fps}
 
 
-def analyse(timeline, subtitle_track, audio_track, language, lead, log):
-    speech = listen(timeline, subtitle_track, audio_track, language, log)
+def analyse(timeline, subtitle_track, audio_track, options, hold, log):
+    speech = listen(timeline, subtitle_track, audio_track, options["language"], log)
     base, end, groups = speech["base"], speech["end"], speech["groups"]
     sound = min(c.GetStart() for c in timeline.GetItemListInTrack("audio", audio_track)
                 if c.GetEnd() > base and c.GetStart() < end)
-    plan_titles(groups, speech["times"], base, speech["fps"], lead, max(sound, timeline.GetStartFrame()))
+    plan_titles(groups, speech["times"], base, speech["fps"], options["lead"],
+                max(sound, timeline.GetStartFrame()), hold,
+                options["max_fill"] if options["fill_gaps"] else 0)
+    restyle(groups, options["case"], options["punctuation"])
     return groups, speech["guessed"]
 
 
@@ -500,20 +610,27 @@ def free_track(timeline):
     return free
 
 
-def build(project, timeline, style, groups, log):
-    source = style.GetFusionCompByIndex(1)
-    splines = follower_splines(find_follower(source))
+def read_style(style):
+    """Zapis kompozycji tytułu-wzoru i nazwy krzywych, które animują jego słowa."""
+    splines = follower_splines(find_follower(style.GetFusionCompByIndex(1)))
     if not splines:
         raise CaptionError("Wybrany tytuł nie ma animacji w modyfikatorze Follower.")
     folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
-    playhead = timeline.GetCurrentTimecode()
-    made, track, old_name = [], free_track(timeline), None
     try:
         path = os.path.join(folder, "styl.comp")
         if not style.ExportFusionComp(path, 1):
             raise CaptionError("Nie udało się odczytać stylu tytułu.")
         with open(path, encoding="utf-8") as f:
-            template = f.read()
+            return f.read(), splines
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def build(timeline, template, splines, groups, log):
+    folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
+    playhead = timeline.GetCurrentTimecode()
+    made, track, old_name = [], free_track(timeline), None
+    try:
         span = key_span(template, splines)
         if track:
             old_name = timeline.GetTrackName("video", track)
@@ -526,7 +643,7 @@ def build(project, timeline, style, groups, log):
             log("Tworzę napis %d z %d…" % (n + 1, len(groups)))
             length = g["out"] - g["in"]
             zone = int(max(MIN_ZONE, 3 * (length + span)))
-            words = [(char, max(0, frame - g["in"])) for (char, _), frame in zip(g["words"], g["frames"])]
+            words = [(char, frame - g["in"]) for (char, _), frame in zip(g["words"], g["frames"])]
             path = os.path.join(folder, "napis.comp")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(retime(template, splines, words, zone, length))
@@ -563,10 +680,13 @@ def build(project, timeline, style, groups, log):
     return track
 
 
-def generate(project, timeline, style, subtitle_track=1, audio_track=1, language="pl", lead=4, log=print):
+def generate(timeline, style, subtitle_track=1, audio_track=1, options=None, log=print):
+    options = clean_options(options or {})
     started = time.time()
-    groups, guessed = analyse(timeline, subtitle_track, audio_track, language, lead, log)
-    build(project, timeline, style, groups, log)
+    template, splines = read_style(style)
+    hold = frames_until_visible(template, splines)
+    groups, guessed = analyse(timeline, subtitle_track, audio_track, options, hold, log)
+    build(timeline, template, splines, groups, log)
     timeline.SetTrackEnable("subtitle", subtitle_track, False)
     message = "Gotowe: %d napisów w %d s." % (len(groups), time.time() - started)
     if guessed:
@@ -577,32 +697,72 @@ def generate(project, timeline, style, subtitle_track=1, audio_track=1, language
 
 # --------------------------------------------------------------------- okno
 
+ACCENT = "#4fd1a5"
+HEADING = "font-size: 14px; color: #f0f0f0;"
+LINE = "background-color: #17171a; border: none;"
+BUTTON = "QPushButton { border: 1px solid #55555c; border-radius: 12px; padding: 5px 12px; }" \
+         "QPushButton:hover { border-color: %s; }" % ACCENT
+MAIN_BUTTON = "QPushButton { background-color: #1c1c1f; color: %s; border: 1px solid #101012;" \
+              " border-radius: 16px; font-size: 15px; font-weight: bold; }" \
+              "QPushButton:hover { border-color: %s; }" \
+              "QPushButton:disabled { color: #66666c; }" % (ACCENT, ACCENT)
+DEFAULT_PRESET = "Domyślny"
+
+
 def show_window(resolve, fusion, bmd):
-    project = resolve.GetProjectManager().GetCurrentProject()
-    timeline = project.GetCurrentTimeline() if project else None
     ui = fusion.UIManager
     disp = bmd.UIDispatcher(ui)
 
-    def row(label, widget):
-        return ui.HGroup({"Weight": 0}, [ui.Label({"Text": label, "Weight": 0.35}), widget])
+    def line():
+        return ui.Label({"StyleSheet": LINE, "MinimumSize": [10, 2], "MaximumSize": [5000, 2], "Weight": 0})
 
-    win = disp.AddWindow({"ID": "LSC", "WindowTitle": NAME, "Geometry": [500, 300, 520, 300]}, [
-        ui.VGroup({"Spacing": 8}, [
-            row("Napisy", ui.ComboBox({"ID": "Subs", "Weight": 0.65})),
-            row("Głos", ui.ComboBox({"ID": "Audio", "Weight": 0.65})),
-            row("Styl animacji", ui.ComboBox({"ID": "Style", "Weight": 0.65})),
-            row("Język", ui.ComboBox({"ID": "Lang", "Weight": 0.65})),
-            row("Wyprzedzenie (klatki)", ui.SpinBox({"ID": "Lead", "Minimum": 0, "Maximum": 30, "Value": 4, "Weight": 0.65})),
+    def heading(text):
+        return ui.Label({"Text": text, "StyleSheet": HEADING, "Weight": 0})
+
+    def row(label, *widgets):
+        name = ui.Label({"Text": label, "Alignment": {"AlignRight": True, "AlignVCenter": True}, "Weight": 0.35})
+        return ui.HGroup({"Weight": 0}, [name] + list(widgets))
+
+    def source(combo, refresh):
+        return ui.HGroup({"Weight": 0}, [
+            ui.ComboBox({"ID": combo, "Weight": 0.92}),
+            ui.Button({"ID": refresh, "Text": "↻", "ToolTip": "Odśwież", "MinimumSize": [34, 24], "Weight": 0.08})])
+
+    win = disp.AddWindow({"ID": "LSC", "WindowTitle": NAME, "Geometry": [500, 160, 500, 580]}, [
+        ui.VGroup({"Spacing": 9}, [
+            ui.Label({"Text": "<span style='color:%s'>Lepsze</span> Snap Captions" % ACCENT,
+                      "StyleSheet": "font-size: 24px; color: #ffffff;", "Weight": 0}),
+            line(),
+            heading("Ścieżka napisów"),
+            source("Subs", "RefreshSubs"),
+            heading("Styl tekstu (Text+)"),
+            source("Style", "RefreshStyle"),
+            heading("Głos"),
+            ui.HGroup({"Weight": 0}, [ui.ComboBox({"ID": "Audio", "Weight": 0.6}),
+                                      ui.ComboBox({"ID": "Lang", "Weight": 0.4})]),
+            line(),
+            heading("Dostosowanie"),
+            row("Preset", ui.ComboBox({"ID": "Preset", "Editable": True, "Weight": 0.4}),
+                ui.Button({"ID": "Save", "Text": "Zapisz", "StyleSheet": BUTTON, "Weight": 0.13}),
+                ui.Button({"ID": "Delete", "Text": "Usuń", "StyleSheet": BUTTON, "Weight": 0.12})),
+            row("Wielkość liter", ui.ComboBox({"ID": "Case", "Weight": 0.65})),
+            row("Usuń interpunkcję", ui.ComboBox({"ID": "Punctuation", "Weight": 0.65})),
+            row("Wypełniaj przerwy", ui.CheckBox({"ID": "Fill", "Text": "", "Checked": True, "Weight": 0.1}),
+                ui.Label({"Text": "Maksymalnie", "Alignment": {"AlignRight": True, "AlignVCenter": True},
+                          "Weight": 0.25}),
+                ui.SpinBox({"ID": "MaxFill", "Minimum": 0, "Maximum": 600, "Suffix": " kl.", "Weight": 0.3})),
+            row("Wyprzedzenie słów",
+                ui.SpinBox({"ID": "Lead", "Minimum": 0, "Maximum": 30, "Suffix": " kl.", "Weight": 0.65})),
+            line(),
             ui.Label({"ID": "Status", "Text": "", "WordWrap": True, "Weight": 1}),
-            ui.HGroup({"Weight": 0}, [
-                ui.Button({"ID": "Close", "Text": "Zamknij"}),
-                ui.Button({"ID": "Go", "Text": "Generuj napisy", "Default": True}),
-            ]),
+            ui.Button({"ID": "Go", "Text": "GENERUJ NAPISY", "StyleSheet": MAIN_BUTTON,
+                       "MinimumSize": [100, 40], "Default": True, "Weight": 0}),
         ])
     ])
     items = win.GetItems()
-    languages = [("Polski", "pl"), ("Angielski", "en"), ("Wykryj sam", "auto")]
-    styles = []
+    state = {"timeline": None, "styles": []}
+    presets = load_presets()
+    choices = {"language": ("Lang", LANGUAGES), "case": ("Case", CASES), "punctuation": ("Punctuation", PUNCTUATION)}
 
     def log(text):
         items["Status"].Text = text
@@ -610,26 +770,88 @@ def show_window(resolve, fusion, bmd):
         win.Repaint()
         disp.StepLoop() if hasattr(disp, "StepLoop") else None
 
-    if timeline:
-        styles = list_styles(timeline)
-        for k in range(1, timeline.GetTrackCount("subtitle") + 1):
-            items["Subs"].AddItem("%d: %s" % (k, timeline.GetTrackName("subtitle", k)))
-        for k in range(1, timeline.GetTrackCount("audio") + 1):
-            items["Audio"].AddItem("A%d: %s" % (k, timeline.GetTrackName("audio", k)))
-        for label, _ in styles:
-            items["Style"].AddItem(label)
-    for label, _ in languages:
-        items["Lang"].AddItem(label)
+    def fill_combo(name, labels):
+        """Wypełnia listę od nowa i zachowuje wybór, jeśli nadal istnieje."""
+        chosen = items[name].CurrentText
+        items[name].Clear()
+        for label in labels:
+            items[name].AddItem(label)
+        if chosen in labels:
+            items[name].CurrentIndex = labels.index(chosen)
 
-    problem = None
-    if not timeline:
-        problem = "Najpierw otwórz timeline."
-    elif not timeline.GetTrackCount("subtitle"):
-        problem = "Ten timeline nie ma ścieżki napisów. Zrób najpierw transkrypcję."
-    elif not styles:
-        problem = "Połóż na osi tytuł Text+ z animacją Follower. Posłuży za wzór stylu."
-    items["Go"].Enabled = problem is None
-    items["Status"].Text = problem or "Oś: %s" % timeline.GetName()
+    def refresh(ev=None):
+        project = resolve.GetProjectManager().GetCurrentProject()
+        timeline = state["timeline"] = project.GetCurrentTimeline() if project else None
+        subs, voices, state["styles"] = [], [], []
+        if timeline:
+            subs = ["%d: %s" % (k, timeline.GetTrackName("subtitle", k))
+                    for k in range(1, timeline.GetTrackCount("subtitle") + 1)]
+            voices = ["A%d: %s" % (k, timeline.GetTrackName("audio", k))
+                      for k in range(1, timeline.GetTrackCount("audio") + 1)]
+            state["styles"] = list_styles(timeline)
+        fill_combo("Subs", subs)
+        fill_combo("Audio", voices)
+        fill_combo("Style", [label for label, _ in state["styles"]])
+        problem = None
+        if not timeline:
+            problem = "Najpierw otwórz timeline i kliknij ↻."
+        elif not subs:
+            problem = "Ten timeline nie ma ścieżki napisów. Zrób transkrypcję i kliknij ↻."
+        elif not state["styles"]:
+            problem = "Połóż na osi tytuł Text+ z animacją Follower i kliknij ↻. Posłuży za wzór stylu."
+        items["Go"].Enabled = problem is None
+        items["Status"].Text = problem or "Oś: %s" % timeline.GetName()
+
+    def read_options():
+        options = {key: values[items[name].CurrentIndex][1] for key, (name, values) in choices.items()}
+        options.update(fill_gaps=bool(items["Fill"].Checked), max_fill=int(items["MaxFill"].Value),
+                       lead=int(items["Lead"].Value))
+        return options
+
+    def show_options(options):
+        for key, (name, values) in choices.items():
+            items[name].CurrentIndex = [v for _, v in values].index(options[key])
+        items["Fill"].Checked = options["fill_gaps"]
+        items["MaxFill"].Value = options["max_fill"]
+        items["MaxFill"].Enabled = options["fill_gaps"]
+        items["Lead"].Value = options["lead"]
+
+    def list_presets(chosen):
+        names = [DEFAULT_PRESET] + sorted(presets)
+        items["Preset"].Clear()
+        for name in names:
+            items["Preset"].AddItem(name)
+        items["Preset"].CurrentIndex = names.index(chosen)
+
+    def on_preset(ev):
+        name = items["Preset"].CurrentText
+        if name == DEFAULT_PRESET or name in presets:
+            show_options(presets.get(name, DEFAULTS))
+
+    def store(chosen, message):
+        try:
+            save_presets(presets)
+        except OSError as e:
+            message = "Nie udało się zapisać presetów: %s" % e
+        list_presets(chosen)
+        log(message)
+
+    def on_save(ev):
+        name = (items["Preset"].CurrentText or "").strip()
+        if not name or name == DEFAULT_PRESET:
+            return log("Wpisz w polu Preset własną nazwę i kliknij Zapisz.")
+        presets[name] = read_options()
+        store(name, "Zapisałem preset „%s”." % name)
+
+    def on_delete(ev):
+        name = (items["Preset"].CurrentText or "").strip()
+        if name not in presets:
+            return log("Wybierz z listy własny preset, który chcesz usunąć.")
+        del presets[name]
+        store(DEFAULT_PRESET, "Usunąłem preset „%s”." % name)
+
+    def on_fill(ev):
+        items["MaxFill"].Enabled = bool(items["Fill"].Checked)
 
     def on_close(ev):
         disp.ExitLoop()
@@ -637,9 +859,8 @@ def show_window(resolve, fusion, bmd):
     def on_go(ev):
         items["Go"].Enabled = False
         try:
-            generate(project, timeline, styles[items["Style"].CurrentIndex][1],
-                     items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1,
-                     languages[items["Lang"].CurrentIndex][1], int(items["Lead"].Value), log)
+            generate(state["timeline"], state["styles"][items["Style"].CurrentIndex][1],
+                     items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1, read_options(), log)
         except CaptionError as e:
             log("Nie wyszło: %s" % e)
         except Exception as e:
@@ -648,8 +869,19 @@ def show_window(resolve, fusion, bmd):
         finally:
             items["Go"].Enabled = True
 
+    for name, values in choices.values():
+        fill_combo(name, [label for label, _ in values])
+    list_presets(DEFAULT_PRESET)
+    show_options(DEFAULTS)
+    refresh()
+
     win.On.LSC.Close = on_close
-    win.On.Close.Clicked = on_close
+    win.On.RefreshSubs.Clicked = refresh
+    win.On.RefreshStyle.Clicked = refresh
+    win.On.Preset.CurrentIndexChanged = on_preset
+    win.On.Save.Clicked = on_save
+    win.On.Delete.Clicked = on_delete
+    win.On.Fill.Clicked = on_fill
     win.On.Go.Clicked = on_go
     win.Show()
     disp.RunLoop()
