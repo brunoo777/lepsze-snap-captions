@@ -1,6 +1,23 @@
 # Lepsze Snap Captions
 
-Skrypt do DaVinci Resolve, który zamienia ścieżkę napisów w animowane tytuły Text+. Każde słowo wchodzi wtedy, gdy pada w nagraniu, a nie ze stałym opóźnieniem.
+Dwa skrypty do DaVinci Resolve. Możesz ich używać razem albo osobno:
+
+- **Lepsze Dzielenie Napisów** dzieli transkrypcję na bloczki według sensu zdania.
+- **Lepsze Snap Captions** zamienia napisy w animowane tytuły Text+ zsynchronizowane z mową.
+
+## Lepsze Dzielenie Napisów
+
+Resolve potrafi uciąć napis w środku myśli. Ten skrypt kończy bloczek na kropce albo przecinku, a za długie zdania tnie przed spójnikiem, nigdy po „i”, „w” czy „że”.
+
+1. Zrób transkrypcję w Resolve.
+2. Wybierz **Workspace > Scripts > Lepsze Dzielenie Napisow**.
+3. Ustaw, ile liter mieści się w linijce i ile linijek ma bloczek, potem kliknij **Podziel napisy**.
+
+Nowe bloczki zastępują stare na tej samej osi. Na czas pracy powstaje kopia zapasowa osi. Znika, gdy wszystko się uda, a przy błędzie skrypt ją otwiera. Oś może mieć tylko jedną ścieżkę z napisami. Styl ustawiony dla całej ścieżki napisów wraca do domyślnego.
+
+## Animacja słów
+
+Skrypt „Lepsze Snap Captions” zamienia ścieżkę napisów w animowane tytuły Text+. Każde słowo wchodzi wtedy, gdy pada w nagraniu, a nie ze stałym opóźnieniem.
 
 - **Tekst i podział na linijki** bierze ze ścieżki napisów w Resolve.
 - **Czas każdego słowa** wyznacza z dźwięku na osi, lokalnie, za pomocą Whispera.
@@ -21,10 +38,12 @@ brew install ffmpeg whisper-cpp
 ## Instalacja
 
 ```bash
-cp "Lepsze Snap Captions.py" "$HOME/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/"
+cp "Lepsze Snap Captions.py" "Lepsze Dzielenie Napisow.py" "$HOME/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/"
 ```
 
-## Użycie
+Oba pliki muszą leżeć w tym samym folderze, bo dzielenie korzysta z rozpoznawania mowy z pierwszego skryptu.
+
+## Użycie animacji
 
 1. Zrób transkrypcję w Resolve, tak żeby na osi była ścieżka napisów.
 2. Połóż na osi tytuł Text+ z animacją w modyfikatorze Follower. To wzór stylu.

@@ -257,15 +257,21 @@ def normalize(word):
     return "".join(c for c in word.lower() if c.isalnum())
 
 
+def match_words(caption_words, heard):
+    """Numer usłyszanego słowa dla każdego słowa z napisów albo None."""
+    a = [normalize(w) for w in caption_words]
+    b = [normalize(w[0]) for w in heard]
+    found = [None] * len(a)
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+            found[i1:i2] = range(j1, j2)
+    return found
+
+
 def align(caption_words, heard, onsets, total):
     """Czas każdego słowa z napisów. Zwraca (czasy, liczba słów oszacowanych)."""
     a = [normalize(w) for w in caption_words]
-    b = [normalize(w[0]) for w in heard]
-    times = [None] * len(a)
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
-            for k in range(i2 - i1):
-                times[i1 + k] = onsets[j1 + k]
+    times = [None if j is None else onsets[j] for j in match_words(caption_words, heard)]
     known = sum(t is not None for t in times)
     if known < 0.5 * len(a):
         raise CaptionError("Napisy nie zgadzają się z dźwiękiem (pasuje %d z %d słów). "
@@ -451,7 +457,8 @@ def plan_titles(groups, times, base, fps, lead, floor=0):
                 g["out"] = following["in"]
 
 
-def analyse(timeline, subtitle_track, audio_track, language, lead, log):
+def listen(timeline, subtitle_track, audio_track, language, log):
+    """Napisy z osi i czas każdego ich słowa (w sekundach od klatki base)."""
     fps = timeline_fps(timeline)
     groups = subtitle_groups(timeline, subtitle_track)
     # Zapas po bokach, bo napisy bywają przesunięte względem mowy.
@@ -470,10 +477,17 @@ def analyse(timeline, subtitle_track, audio_track, language, lead, log):
         shutil.rmtree(folder, ignore_errors=True)
     words = [w[1] for g in groups for w in g["words"]]
     times, guessed = align(words, heard, onsets, (end - base) / fps)
+    return {"groups": groups, "heard": heard, "times": times, "guessed": guessed,
+            "base": base, "end": end, "fps": fps}
+
+
+def analyse(timeline, subtitle_track, audio_track, language, lead, log):
+    speech = listen(timeline, subtitle_track, audio_track, language, log)
+    base, end, groups = speech["base"], speech["end"], speech["groups"]
     sound = min(c.GetStart() for c in timeline.GetItemListInTrack("audio", audio_track)
                 if c.GetEnd() > base and c.GetStart() < end)
-    plan_titles(groups, times, base, fps, lead, max(sound, timeline.GetStartFrame()))
-    return groups, guessed
+    plan_titles(groups, speech["times"], base, speech["fps"], lead, max(sound, timeline.GetStartFrame()))
+    return groups, speech["guessed"]
 
 
 def free_track(timeline):
