@@ -680,17 +680,44 @@ def build(timeline, template, splines, groups, log):
     return track
 
 
-def generate(timeline, style, subtitle_track=1, audio_track=1, options=None, log=print):
+def make_editable(project, timeline, track, log):
+    """Przywraca edycję tytułów w Inspectorze.
+
+    Po ImportFusionComp Resolve gubi powiązanie tytułu z Inspectorem i pokazuje pusty
+    panel. Spakowanie tytułów do klipu złożonego i rozpakowanie go w miejscu tworzy
+    je od nowa z tych samych danych.
+    """
+    def state():
+        return [(i.GetStart(), i.GetEnd()) for i in timeline.GetItemListInTrack("video", track) or []]
+
+    before = state()
+    log("Odświeżam napisy w Inspectorze…")
+    pack = timeline.CreateCompoundClip(timeline.GetItemListInTrack("video", track), {"name": NAME + " (tymczasowe)"})
+    if not pack:
+        return False
+    source = pack.GetMediaPoolItem()
+    if not pack.DecomposeInPlace() or state() != before:
+        raise CaptionError("Resolve nie rozpakował napisów. Cofnij ostatni krok (Cmd+Z) albo kliknij klip "
+                           "„%s (tymczasowe)” prawym przyciskiem i wybierz Decompose in Place." % NAME)
+    if source:
+        project.GetMediaPool().DeleteClips([source])
+    return True
+
+
+def generate(project, timeline, style, subtitle_track=1, audio_track=1, options=None, log=print):
     options = clean_options(options or {})
     started = time.time()
     template, splines = read_style(style)
     hold = frames_until_visible(template, splines)
     groups, guessed = analyse(timeline, subtitle_track, audio_track, options, hold, log)
-    build(timeline, template, splines, groups, log)
+    track = build(timeline, template, splines, groups, log)
+    editable = make_editable(project, timeline, track, log)
     timeline.SetTrackEnable("subtitle", subtitle_track, False)
     message = "Gotowe: %d napisów w %d s." % (len(groups), time.time() - started)
     if guessed:
         message += " Czas %d słów oszacowałem, bo Whisper usłyszał je inaczej." % guessed
+    if not editable:
+        message += " Inspector pokaże ich ustawienia dopiero po ponownym otwarciu projektu."
     log(message)
     return groups
 
@@ -867,6 +894,7 @@ def show_window(resolve, fusion, bmd):
 
     def refresh(ev=None):
         project = resolve.GetProjectManager().GetCurrentProject()
+        state["project"] = project
         timeline = state["timeline"] = project.GetCurrentTimeline() if project else None
         subs, voices, state["styles"] = [], [], []
         if timeline:
@@ -956,7 +984,7 @@ def show_window(resolve, fusion, bmd):
 
     def on_go(ev):
         work("Go", lambda: generate(
-            state["timeline"], state["styles"][items["Style"].CurrentIndex][1],
+            state["project"], state["timeline"], state["styles"][items["Style"].CurrentIndex][1],
             items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1, read_options(), log))
 
     def on_look(ev):

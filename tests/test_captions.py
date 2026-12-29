@@ -572,8 +572,8 @@ class Window(unittest.TestCase):
             on.Go.Clicked(None)
             on.LSC.Close(None)
         calls = self.open([t], use)
-        self.assertEqual(calls[0][:4], (t, "tytuł", 1, 2))
-        self.assertEqual(calls[0][4], dict(lsc.DEFAULTS, case="upper", punctuation="all", fill_gaps=False))
+        self.assertEqual(calls[0][1:5], (t, "tytuł", 1, 2))
+        self.assertEqual(calls[0][5], dict(lsc.DEFAULTS, case="upper", punctuation="all", fill_gaps=False))
         self.assertEqual(calls[1], "exit")
 
     def test_look_button_uses_the_current_timeline(self):
@@ -629,6 +629,44 @@ class Window(unittest.TestCase):
             on.RefreshSubs.Clicked(None)
             self.assertEqual(items["Subs"].CurrentIndex, 1)
         self.open(current, use)
+
+
+class Editable(unittest.TestCase):
+    """Tytuły po ImportFusionComp trzeba odtworzyć, inaczej Inspector jest pusty."""
+
+    def run_it(self, packs=True, unpacks=True):
+        log = []
+        clips = [FakeClip(0, 30, "a"), FakeClip(40, 60, "b")]
+        t = FakeTimeline(30, video=clips)
+
+        class Pack:
+            def GetMediaPoolItem(self): return "pula"
+            def DecomposeInPlace(self):
+                if unpacks:
+                    t.tracks["video"] = [FakeClip(0, 30, "a"), FakeClip(40, 60, "b")]
+                return unpacks
+
+        def pack(items, info):
+            log.append(len(items))
+            if packs:
+                t.tracks["video"] = [Pack()]
+                return Pack()
+
+        class Project:
+            def GetMediaPool(self): return self
+            def DeleteClips(self, clips): log.append(clips)
+        t.CreateCompoundClip = pack
+        return lsc.make_editable(Project(), t, 2, lambda m: None), log
+
+    def test_titles_are_recreated_and_the_pool_is_clean(self):
+        self.assertEqual(self.run_it(), (True, [2, ["pula"]]))
+
+    def test_refused_packing_leaves_the_titles(self):
+        self.assertEqual(self.run_it(packs=False), (False, [2]))
+
+    def test_failed_unpacking_keeps_the_source_and_says_what_to_do(self):
+        with self.assertRaisesRegex(lsc.CaptionError, "Decompose in Place"):
+            self.run_it(unpacks=False)
 
 
 class BuildSafety(unittest.TestCase):
