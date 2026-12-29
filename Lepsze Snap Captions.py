@@ -677,10 +677,10 @@ def build(timeline, template, splines, groups, log):
     finally:
         timeline.SetCurrentTimecode(playhead)
         shutil.rmtree(folder, ignore_errors=True)
-    return track
+    return track, made
 
 
-def make_editable(project, timeline, track, log):
+def make_editable(project, timeline, track, titles, log):
     """Przywraca edycję tytułów w Inspectorze.
 
     Po ImportFusionComp Resolve gubi powiązanie tytułu z Inspectorem i pokazuje pusty
@@ -691,16 +691,28 @@ def make_editable(project, timeline, track, log):
         return [(i.GetStart(), i.GetEnd()) for i in timeline.GetItemListInTrack("video", track) or []]
 
     before = state()
+    wanted = {t.GetUniqueId() for t in titles}
+    # Klip złożony zajmuje całe miejsce od pierwszego do ostatniego tytułu. Gdyby leżało
+    # tam coś jeszcze, Resolve odłożyłby go na inną ścieżkę, stąd osobne grupy.
+    runs = [[]]
+    for item in sorted(timeline.GetItemListInTrack("video", track) or [], key=lambda i: i.GetStart()):
+        if item.GetUniqueId() in wanted:
+            runs[-1].append(item)
+        elif runs[-1]:
+            runs.append([])
     log("Odświeżam napisy w Inspectorze…")
-    pack = timeline.CreateCompoundClip(timeline.GetItemListInTrack("video", track), {"name": NAME + " (tymczasowe)"})
-    if not pack:
-        return False
-    source = pack.GetMediaPoolItem()
-    if not pack.DecomposeInPlace() or state() != before:
-        raise CaptionError("Resolve nie rozpakował napisów. Cofnij ostatni krok (Cmd+Z) albo kliknij klip "
-                           "„%s (tymczasowe)” prawym przyciskiem i wybierz Decompose in Place." % NAME)
-    if source:
-        project.GetMediaPool().DeleteClips([source])
+    for run in filter(None, runs):
+        pack = timeline.CreateCompoundClip(run, {"name": NAME + " (tymczasowe)"})
+        if not pack:
+            return False
+        source = pack.GetMediaPoolItem()
+        if not pack.DecomposeInPlace():
+            raise CaptionError("Resolve nie rozpakował napisów. Kliknij klip „%s (tymczasowe)” prawym "
+                               "przyciskiem i wybierz Decompose in Place." % NAME)
+        if source:
+            project.GetMediaPool().DeleteClips([source])
+    if state() != before:
+        raise CaptionError("Resolve odłożył napisy w inne miejsce. Cofnij zmiany (Cmd+Z).")
     return True
 
 
@@ -710,8 +722,8 @@ def generate(project, timeline, style, subtitle_track=1, audio_track=1, options=
     template, splines = read_style(style)
     hold = frames_until_visible(template, splines)
     groups, guessed = analyse(timeline, subtitle_track, audio_track, options, hold, log)
-    track = build(timeline, template, splines, groups, log)
-    editable = make_editable(project, timeline, track, log)
+    track, titles = build(timeline, template, splines, groups, log)
+    editable = make_editable(project, timeline, track, titles, log)
     timeline.SetTrackEnable("subtitle", subtitle_track, False)
     message = "Gotowe: %d napisów w %d s." % (len(groups), time.time() - started)
     if guessed:
@@ -724,34 +736,60 @@ def generate(project, timeline, style, subtitle_track=1, audio_track=1, options=
 
 # ------------------------------------------------------ wygląd wielu napisów
 
-# To należy do konkretnego napisu albo klipu, a nie do jego wyglądu.
-NOT_LOOK = {"StyledText", "GlobalIn", "GlobalOut", "Width", "Height", "UseFrameFormatSettings", "Depth"}
-
-
-def fixed_inputs(comp_text, tool):
-    """{nazwa: zapis} ustawień narzędzia, które mają stałą wartość (bez animacji i połączeń)."""
-    m = re.search(r"(?m)^\s*%s = TextPlus \{" % re.escape(tool), comp_text)
-    if not m:
-        raise CaptionError("Nie znalazłem tekstu „%s” w tytule." % tool)
-    block = comp_text[m.end() - 1:block_end(comp_text, m.end() - 1)]
-    found, at = {}, 0
-    for m in re.finditer(r'(?:\["([^"]+)"\]|(\w+)) = Input \{', block):
-        if m.start() < at:
-            continue
-        at = block_end(block, m.end() - 1)
-        body = block[m.end():at]
-        if "SourceOp" not in body and "Expression" not in body and "Value" in body:
-            found[m.group(1) or m.group(2)] = " ".join(body.split())
+def entries(block, pattern):
+    """{nazwa: (początek, koniec)} wpisów pasujących do wzorca na najwyższym poziomie bloku."""
+    found, at = {}, 1
+    for m in re.finditer(r'(?:\["([^"]+)"\]|(\w+)) = %s \{' % pattern, block):
+        if m.start() >= at:
+            at = block_end(block, m.end() - 1)
+            found[m.group(1) or m.group(2)] = (m.start(), at)
     return found
 
 
-def main_text(comp):
-    """Narzędzie Text+, którego tekstem steruje Follower. To ono jest widoczne w Inspectorze."""
-    for tool in comp.GetToolList(False, "TextPlus").values():
-        source = tool.StyledText.GetConnectedOutput()
-        if source and source.GetTool().ID == "StyledTextFollower" and not tool.Name.startswith("Instance_"):
-            return tool
-    return None
+def tools_block(comp_text):
+    m = re.search(r"(?m)^\s*Tools = (?:ordered\(\) )?\{", comp_text)
+    if not m:
+        raise CaptionError("Nie udało się odczytać budowy napisu.")
+    return m.end() - 1, block_end(comp_text, m.end() - 1)
+
+
+def replace_entries(block, pattern, names, other):
+    """Podmienia w bloku wpisy o podanych nazwach na wpisy z drugiego bloku."""
+    mine, theirs = entries(block, pattern), entries(other, pattern)
+    if any(n not in mine or n not in theirs for n in names):
+        raise CaptionError("Ten napis ma inną animację niż pozostałe. Przenoszenie działa "
+                           "między napisami wygenerowanymi z tego samego stylu.")
+    for name in sorted(names, key=lambda n: mine[n], reverse=True):
+        (a, b), (c, d) = mine[name], theirs[name]
+        block = block[:a] + other[c:d] + block[b:]
+    return block
+
+
+def dress(look, own, follower, splines):
+    """Kompozycja napisu look (wygląd i efekty) z tekstem i czasem słów napisu own."""
+    a, b = tools_block(look)
+    c, d = tools_block(own)
+    theirs = own[c:d]
+    tools = replace_entries(look[a:b], r"BezierSpline", splines, theirs)
+    kind = "StyledTextFollower"
+    mine, other = entries(tools, kind), entries(theirs, kind)
+    if follower not in mine or follower not in other:
+        raise CaptionError("Nie znalazłem animacji słów w jednym z napisów.")
+    (e, f), (g, h) = mine[follower], other[follower]
+
+    def inputs(block):
+        m = re.search(r"Inputs = \{", block)
+        return m.end() - 1, block_end(block, m.end() - 1)
+
+    old, new = tools[e:f], theirs[g:h]
+    (i, j), (k, l) = inputs(old), inputs(new)
+    old = old[:i] + replace_entries(old[i:j], "Input", ["Text", "Delay"], new[k:l]) + old[j:]
+    result = look[:a] + tools[:e] + old + tools[f:] + look[b:]
+    for name in ("RenderRange", "GlobalRange"):
+        line = re.search(r"(?m)^\s*%s = \{[^}]*\}" % name, own)
+        if line:
+            result = re.sub(r"(?m)^\s*%s = \{[^}]*\}" % name, lambda m: line.group(0), result, count=1)
+    return result
 
 
 def generated(item):
@@ -771,39 +809,49 @@ def caption_at_playhead(timeline):
     raise CaptionError("Ustaw głowicę na napisie, którego wygląd chcesz przenieść na pozostałe.")
 
 
-def copy_look(timeline, log=print):
-    """Przenosi wygląd tekstu z napisu pod głowicą na resztę napisów z tej samej ścieżki."""
+def copy_look(project, timeline, log=print):
+    """Przenosi wygląd i efekty Fusion z napisu pod głowicą na resztę napisów z tej ścieżki."""
     track, source = caption_at_playhead(timeline)
     if timeline.GetIsTrackLocked("video", track):
         raise CaptionError("Ścieżka V%d jest zablokowana." % track)
+    others = [i for i in timeline.GetItemListInTrack("video", track)
+              if i.GetUniqueId() != source.GetUniqueId() and generated(i)]
+    if not others:
+        raise CaptionError("Na tej ścieżce nie ma innych napisów.")
+    playhead = timeline.GetCurrentTimecode()
     folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
 
     def read(item):
-        tool = main_text(item.GetFusionCompByIndex(1))
         path = os.path.join(folder, "napis.comp")
-        if not tool or not item.ExportFusionComp(path, 1):
-            raise CaptionError("Nie udało się odczytać wyglądu napisu.")
+        if not item.ExportFusionComp(path, 1):
+            raise CaptionError("Nie udało się odczytać napisu.")
         with open(path, encoding="utf-8") as f:
-            return tool, fixed_inputs(f.read(), tool.Name)
+            return f.read()
 
     try:
-        pattern, look = read(source)
-        others = [i for i in timeline.GetItemListInTrack("video", track)
-                  if i.GetUniqueId() != source.GetUniqueId() and generated(i)]
-        changed = 0
+        follower = find_follower(source.GetFusionCompByIndex(1))
+        splines, look = follower_splines(follower), read(source)
+        # Najpierw wszystkie zapisy, żeby błąd nie zostawił połowy napisów zmienionej.
+        paths = []
         for n, item in enumerate(others):
+            paths.append(os.path.join(folder, "nowy%d.comp" % n))
+            with open(paths[-1], "w", encoding="utf-8") as f:
+                f.write(dress(look, read(item), follower.Name, splines))
+        for n, (item, path) in enumerate(zip(others, paths)):
             log("Zmieniam napis %d z %d…" % (n + 1, len(others)))
-            tool, old = read(item)
-            # Ustawienie zapisane tylko w jednym z napisów ma w drugim wartość domyślną.
-            names = [k for k in sorted(set(look) | set(old)) if k not in NOT_LOOK and look.get(k) != old.get(k)]
-            for name in names:
-                tool.SetInput(name, pattern.GetInput(name))
-            changed += bool(names)
+            before = item.GetFusionCompNameList()
+            if not item.ImportFusionComp(path):
+                raise CaptionError("Resolve przerwał na napisie %d z %d. Cofnij zmiany (Cmd+Z)." % (n + 1, len(others)))
+            if item.GetFusionCompCount() > 1:
+                for name in before:
+                    item.DeleteFusionCompByName(name)
+        editable = make_editable(project, timeline, track, [source] + others, log)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-    log("Gotowe: przeniosłem wygląd na %d napisów." % changed if changed
-        else "Wszystkie napisy na tej ścieżce już wyglądają tak samo.")
-    return changed
+        timeline.SetCurrentTimecode(playhead)
+    log("Gotowe: przeniosłem wygląd i efekty na %d napisów.%s" % (
+        len(others), "" if editable else " Inspector pokaże ich ustawienia po ponownym otwarciu projektu."))
+    return len(others)
 
 
 # --------------------------------------------------------------------- okno
@@ -818,6 +866,17 @@ MAIN_BUTTON = "QPushButton { background-color: #1c1c1f; color: %s; border: 1px s
               "QPushButton:hover { border-color: %s; }" \
               "QPushButton:disabled { color: #66666c; }" % (ACCENT, ACCENT)
 DEFAULT_PRESET = "Domyślny"
+
+
+def open_edit_page(resolve, timeline, wait=5.0):
+    """Na stronie Fusion Resolve nie podaje pozycji głowicy, więc pracujemy na stronie Edit."""
+    if resolve.GetCurrentPage() != "edit":
+        resolve.OpenPage("edit")
+    until = time.time() + wait
+    while not timeline.GetCurrentTimecode():
+        if time.time() > until:
+            raise CaptionError("Przejdź na stronę Edit i spróbuj ponownie.")
+        time.sleep(0.1)
 
 
 def show_window(resolve, fusion, bmd):
@@ -868,8 +927,8 @@ def show_window(resolve, fusion, bmd):
             ui.Label({"ID": "Status", "Text": "", "WordWrap": True, "Weight": 1}),
             ui.Button({"ID": "Go", "Text": "GENERUJ NAPISY", "StyleSheet": MAIN_BUTTON,
                        "MinimumSize": [100, 40], "Default": True, "Weight": 0}),
-            ui.Button({"ID": "Look", "Text": "Przenieś wygląd na wszystkie napisy", "StyleSheet": BUTTON,
-                       "ToolTip": "Czcionka, kolor i rozmiar z napisu pod głowicą", "Weight": 0}),
+            ui.Button({"ID": "Look", "Text": "Przenieś wygląd i efekty na wszystkie napisy", "StyleSheet": BUTTON,
+                       "ToolTip": "Czcionka, kolor i efekty Fusion z napisu pod głowicą", "Weight": 0}),
         ])
     ])
     items = win.GetItems()
@@ -983,9 +1042,11 @@ def show_window(resolve, fusion, bmd):
             items[button].Enabled = True
 
     def on_go(ev):
-        work("Go", lambda: generate(
-            state["project"], state["timeline"], state["styles"][items["Style"].CurrentIndex][1],
-            items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1, read_options(), log))
+        def action():
+            open_edit_page(resolve, state["timeline"])
+            generate(state["project"], state["timeline"], state["styles"][items["Style"].CurrentIndex][1],
+                     items["Subs"].CurrentIndex + 1, items["Audio"].CurrentIndex + 1, read_options(), log)
+        work("Go", action)
 
     def on_look(ev):
         def action():
@@ -993,7 +1054,8 @@ def show_window(resolve, fusion, bmd):
             timeline = project.GetCurrentTimeline() if project else None
             if not timeline:
                 raise CaptionError("Najpierw otwórz timeline.")
-            copy_look(timeline, log)
+            open_edit_page(resolve, timeline)
+            copy_look(project, timeline, log)
         work("Look", action)
 
     for name, values in choices.values():

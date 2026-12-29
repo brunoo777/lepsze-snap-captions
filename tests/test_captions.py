@@ -407,74 +407,107 @@ class Presets(unittest.TestCase):
 
 
 class Look(unittest.TestCase):
+    """Przenoszenie kompozycji: wygląd z jednego napisu, tekst i czas słów z drugiego."""
     TEXT = """Composition {
+	RenderRange = { 0, %(end)d },
+	GlobalRange = { 0, %(end)d },
 	Tools = {
-		Template = TextPlus {
+		Fade = BezierSpline {
+			KeyFrames = {
+				[0] = { %(key)d }
+			}
+		},
+		Glow1Gain = BezierSpline {
+			KeyFrames = {
+				[0] = { %(glow)d }
+			}
+		},
+		Follower1 = StyledTextFollower {
 			Inputs = {
-				GlobalOut = Input { Value = %(end)d, },
-				StyledText = Input {
-					SourceOp = "Follower1",
-					Source = "StyledText",
-				},
-				Size = Input { Expression = "a", Value = 1, },
-				["Gamut.X"] = Input { Value = 1, },
-				%(look)s
+				Delay = Input { Value = %(delay)d, },
+				Text = Input { Value = "%(text)s", },
+				Softness1 = Input { Value = %(glow)d, }
 			},
 		},
-		Instance_Template = TextPlus {
-			Inputs = { Font = Input { Value = "inna", }, },
-		}
+		Template = TextPlus {
+			Inputs = { Font = Input { Value = "%(font)s", }, },
+		}%(extra)s
 	},
 }"""
+    GLOW = """,
+		SoftGlow1 = SoftGlow {
+			Inputs = { Text = Input { Value = "nie ruszaj", }, },
+		}"""
 
-    def test_only_fixed_values_of_the_right_tool(self):
-        found = lsc.fixed_inputs(self.TEXT % {"end": 5, "look": 'Font = Input { Value = "A } B", },'}, "Template")
-        self.assertEqual(sorted(found), ["Font", "Gamut.X", "GlobalOut"])
-        self.assertIn("A } B", found["Font"])
+    def setUp(self):
+        self.look = self.TEXT % dict(end=30, key=1, glow=7, delay=1000, text="raz", font="Lato", extra=self.GLOW)
+        self.own = self.TEXT % dict(end=50, key=2, glow=0, delay=1500, text="A } dwa", font="Arial", extra="")
 
-    def run_copy(self, playhead, locked=False):
-        look = {"a": {"Font": "Lato", "Red1": 0.5}, "b": {"Font": "Arial", "Size2": 3}, "c": {"Font": "Lato", "Red1": 0.5}}
-        test = self
+    def test_dress(self):
+        expected = self.TEXT % dict(end=50, key=2, glow=7, delay=1500, text="A } dwa", font="Lato", extra=self.GLOW)
+        self.assertEqual(lsc.dress(self.look, self.own, "Follower1", ["Fade"]), expected)
 
-        class Tool:
-            Name = "Template"
-            def __init__(self, item): self.item, self.set = item, {}
-            def GetInput(self, name): return look[self.item.id].get(name, "domyślne")
-            def SetInput(self, name, value): self.set[name] = value
+    def test_different_animation_is_refused(self):
+        with self.assertRaisesRegex(lsc.CaptionError, "inną animację"):
+            lsc.dress(self.look, self.own.replace("Fade", "Move"), "Follower1", ["Fade"])
+
+    def run_copy(self, playhead, locked=False, own=None):
+        texts = {"a": self.look, "b": own or self.own, "c": self.own}
 
         class Item:
+            Name = "Follower1"
             def __init__(self, id, start, end, ours=True):
-                self.id, self.a, self.b, self.ours, self.tool = id, start, end, ours, Tool(self)
+                self.id, self.a, self.b, self.ours, self.comps, self.got = id, start, end, ours, ["stara"], None
             def GetUniqueId(self): return self.id
             def GetStart(self): return self.a
             def GetEnd(self): return self.b
             def GetFusionCompByIndex(self, i): return self
+            def GetFusionCompNameList(self): return list(self.comps)
+            def GetFusionCompCount(self): return len(self.comps)
+            def DeleteFusionCompByName(self, name): self.comps.remove(name)
             def ExportFusionComp(self, path, i):
-                lines = "".join("%s = Input { Value = %r, }," % kv for kv in look[self.id].items())
                 with open(path, "w", encoding="utf-8") as f:
-                    f.write(test.TEXT % {"end": self.b, "look": lines})
+                    f.write(texts[self.id])
+                return True
+            def ImportFusionComp(self, path):
+                with open(path, encoding="utf-8") as f:
+                    self.got = f.read()
+                self.comps.append("nowa")
                 return True
 
         items = [Item("a", 0, 30), Item("b", 30, 60), Item("c", 60, 90), Item("wzor", 90, 120, ours=False)]
+        self.items = items
 
         class Timeline(FakeTimeline):
             def GetTrackCount(self, kind): return 1
             def GetItemListInTrack(self, kind, n): return items
             def GetIsTrackLocked(self, kind, n): return locked
             def GetCurrentTimecode(self): return playhead
+            def SetCurrentTimecode(self, tc): return True
 
-        saved = lsc.generated, lsc.main_text
-        lsc.generated, lsc.main_text = lambda i: i.ours, lambda c: c.tool
+        packed = []
+        saved = lsc.generated, lsc.find_follower, lsc.follower_splines, lsc.make_editable
+        lsc.generated, lsc.find_follower = lambda i: i.ours, lambda c: c
+        lsc.follower_splines = lambda f: ["Fade"]
+        lsc.make_editable = lambda p, t, n, titles, log: packed.extend(i.id for i in titles) or True
         try:
-            count = lsc.copy_look(Timeline(30), lambda m: None)
+            lsc.copy_look(None, Timeline(30), lambda m: None)
         finally:
-            lsc.generated, lsc.main_text = saved
-        return count, {i.id: i.tool.set for i in items}
+            lsc.generated, lsc.find_follower, lsc.follower_splines, lsc.make_editable = saved
+        return packed
 
     def test_look_goes_to_other_captions_only(self):
-        count, changes = self.run_copy("00:00:00:29")
-        self.assertEqual(count, 1)  # „c” wygląda już tak samo
-        self.assertEqual(changes, {"a": {}, "b": {"Font": "Lato", "Red1": 0.5, "Size2": "domyślne"}, "c": {}, "wzor": {}})
+        self.assertEqual(self.run_copy("00:00:00:29"), ["a", "b", "c"])
+        a, b, c, other = self.items
+        self.assertEqual((a.got, other.got), (None, None))
+        self.assertIn("SoftGlow1", b.got)
+        self.assertIn("A } dwa", b.got)
+        self.assertEqual(b.comps, ["nowa"])
+
+    def test_problem_with_one_caption_changes_nothing(self):
+        with self.assertRaises(lsc.CaptionError):
+            self.run_copy("00:00:00:29", own=self.own.replace("Fade", "Move"))
+        self.assertEqual([i.got for i in self.items], [None] * 4)
 
     def test_playhead_must_be_on_a_generated_caption(self):
         with self.assertRaisesRegex(lsc.CaptionError, "głowicę"):
@@ -537,7 +570,7 @@ class Window(unittest.TestCase):
             def __init__(self, **k): self.__dict__.update(k)
 
         project = Any(GetCurrentTimeline=lambda: timeline[0])
-        resolve = Any(GetProjectManager=lambda: Any(GetCurrentProject=lambda: project))
+        resolve = Any(GetCurrentPage=lambda: "edit", GetProjectManager=lambda: Any(GetCurrentProject=lambda: project))
         saved = lsc.PRESETS, lsc.list_styles, lsc.generate, lsc.load_presets, lsc.save_presets
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "p.json")
@@ -554,6 +587,7 @@ class Window(unittest.TestCase):
     def timeline(self, name="Oś", subtitles=1):
         class T:
             def GetName(self): return name
+            def GetCurrentTimecode(self): return "01:00:00:00"
             def GetTrackCount(self, kind): return subtitles if kind == "subtitle" else 2
             def GetTrackName(self, kind, n): return "%s %d" % (kind, n)
         return T()
@@ -576,9 +610,29 @@ class Window(unittest.TestCase):
         self.assertEqual(calls[0][5], dict(lsc.DEFAULTS, case="upper", punctuation="all", fill_gaps=False))
         self.assertEqual(calls[1], "exit")
 
+    def test_work_started_on_the_fusion_page_moves_to_edit(self):
+        # Regresja: na stronie Fusion GetCurrentTimecode zwraca None.
+        class Resolve:
+            page = "fusion"
+            def GetCurrentPage(self): return self.page
+            def OpenPage(self, page): self.page = page
+
+        class Timeline:
+            asked = 0
+            def GetCurrentTimecode(self):
+                self.asked += 1
+                return "01:00:00:00" if resolve.page == "edit" and self.asked > 2 else None
+        resolve = Resolve()
+        lsc.open_edit_page(resolve, Timeline())
+        self.assertEqual(resolve.page, "edit")
+        resolve.OpenPage = lambda page: None
+        resolve.page = "fusion"
+        with self.assertRaisesRegex(lsc.CaptionError, "stronę Edit"):
+            lsc.open_edit_page(resolve, Timeline(), wait=0)
+
     def test_look_button_uses_the_current_timeline(self):
         current, used = [self.timeline("A")], []
-        original, lsc.copy_look = lsc.copy_look, lambda t, log: used.append(t.GetName())
+        original, lsc.copy_look = lsc.copy_look, lambda p, t, log: used.append(t.GetName())
 
         def use(items, on, calls):
             current[0] = self.timeline("B")
@@ -634,39 +688,54 @@ class Window(unittest.TestCase):
 class Editable(unittest.TestCase):
     """Tytuły po ImportFusionComp trzeba odtworzyć, inaczej Inspector jest pusty."""
 
-    def run_it(self, packs=True, unpacks=True):
+    def run_it(self, ours="abc", packs=True, unpacks=True, moves=False):
         log = []
-        clips = [FakeClip(0, 30, "a"), FakeClip(40, 60, "b")]
-        t = FakeTimeline(30, video=clips)
 
-        class Pack:
+        class Clip(FakeClip):
+            def GetUniqueId(self): return self.GetName()
+
+        clips = [Clip(0, 30, "a"), Clip(40, 60, "b"), Clip(60, 90, "c")]
+        t = FakeTimeline(30, video=list(clips))
+
+        class Pack(Clip):
+            def __init__(self, items): self.items = items
             def GetMediaPoolItem(self): return "pula"
             def DecomposeInPlace(self):
                 if unpacks:
-                    t.tracks["video"] = [FakeClip(0, 30, "a"), FakeClip(40, 60, "b")]
+                    t.tracks["video"] = sorted([i for i in t.tracks["video"] if i is not self]
+                                               + ([] if moves else self.items), key=lambda i: i.GetStart())
                 return unpacks
 
         def pack(items, info):
-            log.append(len(items))
-            if packs:
-                t.tracks["video"] = [Pack()]
-                return Pack()
+            log.append("".join(i.GetName() for i in items))
+            if not packs:
+                return None
+            made = Pack(items)
+            t.tracks["video"] = [i for i in t.tracks["video"] if i not in items]
+            return made
 
         class Project:
             def GetMediaPool(self): return self
             def DeleteClips(self, clips): log.append(clips)
         t.CreateCompoundClip = pack
-        return lsc.make_editable(Project(), t, 2, lambda m: None), log
+        titles = [c for c in clips if c.GetName() in ours]
+        return lsc.make_editable(Project(), t, 2, titles, lambda m: None), log
 
     def test_titles_are_recreated_and_the_pool_is_clean(self):
-        self.assertEqual(self.run_it(), (True, [2, ["pula"]]))
+        self.assertEqual(self.run_it(), (True, ["abc", ["pula"]]))
+
+    def test_clip_in_the_middle_splits_the_pack(self):
+        # Regresja: pakowanie ponad obcym klipem przenosiło napisy na nową ścieżkę.
+        self.assertEqual(self.run_it(ours="ac"), (True, ["a", ["pula"], "c", ["pula"]]))
 
     def test_refused_packing_leaves_the_titles(self):
-        self.assertEqual(self.run_it(packs=False), (False, [2]))
+        self.assertEqual(self.run_it(packs=False), (False, ["abc"]))
 
-    def test_failed_unpacking_keeps_the_source_and_says_what_to_do(self):
+    def test_problems_are_reported(self):
         with self.assertRaisesRegex(lsc.CaptionError, "Decompose in Place"):
             self.run_it(unpacks=False)
+        with self.assertRaisesRegex(lsc.CaptionError, "inne miejsce"):
+            self.run_it(moves=True)
 
 
 class BuildSafety(unittest.TestCase):

@@ -63,9 +63,16 @@ Stary napis zostaje na ekranie, dopóki pierwsze słowo nowego nie jest wyraźni
 - **Wypełniaj przerwy** trzyma napis na ekranie do następnego, jeśli przerwa w transkrypcji nie jest dłuższa niż **Maksymalnie**.
 - **↻** wczytuje listy od nowa, także po przejściu na inną oś.
 
-### Czcionka i kolor wszystkich napisów naraz
+### Wygląd wszystkich napisów naraz
 
-Zaznacz napisy na osi i zmień wygląd w Inspectorze. Możesz też zmienić jeden napis, zostawić na nim głowicę i kliknąć **Przenieś wygląd na wszystkie napisy**. Skrypt przeniesie ustawienia tekstu na wszystkie wygenerowane napisy z tej samej ścieżki. Treść i animacja się nie zmieniają.
+Czcionkę, kolor i rozmiar zmienisz w Inspectorze po zaznaczeniu wielu napisów.
+
+Strona Fusion otwiera tylko jeden klip naraz, dlatego efekty takie jak Soft Glow czy Drop Shadow przenosi skrypt:
+
+1. Ustaw głowicę na jednym z wygenerowanych napisów i dodaj efekty na stronie Fusion.
+2. Zostaw na nim głowicę i kliknij **Przenieś wygląd i efekty na wszystkie napisy**.
+
+Pozostałe napisy z tej samej ścieżki dostają całą kompozycję tego napisu. Zachowują swój tekst i czas wejścia słów, ale tracą własne zmiany wyglądu.
 
 ## Jak to działa
 
