@@ -41,7 +41,9 @@ CASES = [("Bez zmian", "none"), ("WIELKIE LITERY", "upper"), ("małe litery", "l
 PUNCTUATION = [("Zostaw", "none"), ("Kropki i przecinki", "basic"), ("Cała", "all")]
 IMPORTANT = [("Bez wyróżniania", "none"), ("Tylko pierwsze zdanie", "first"),
              ("Pierwsze i końce zdań", "auto")]
+STOP_MOTION = [("Bez efektu", "none"), ("Delikatny", "soft"), ("Klasyczny", "classic"), ("Mocny", "strong")]
 DEFAULTS = {"language": "pl", "lead": 4, "case": "none", "punctuation": "none", "important": "none",
+            "stop_motion": "none",
             "fill_gaps": True, "max_fill": 60}
 
 
@@ -507,7 +509,8 @@ def save_presets(presets, path=PRESETS):
 
 def clean_options(options):
     """Uzupełnia brakujące ustawienia i zamienia błędne na domyślne."""
-    allowed = {"language": LANGUAGES, "case": CASES, "punctuation": PUNCTUATION, "important": IMPORTANT}
+    allowed = {"language": LANGUAGES, "case": CASES, "punctuation": PUNCTUATION, "important": IMPORTANT,
+               "stop_motion": STOP_MOTION}
     limits = {"lead": 30, "max_fill": 600}
     clean = dict(DEFAULTS)
     for key, value in options.items():
@@ -725,6 +728,8 @@ def generate(project, timeline, style, subtitle_track=1, audio_track=1, options=
     started = time.time()
     template, splines = read_style(style)
     hold = frames_until_visible(template, splines)
+    if options["stop_motion"] != "none":
+        template = add_stop_motion(template, *stop_motion_settings(options["stop_motion"], timeline_fps(timeline)))
     groups, guessed = analyse(timeline, subtitle_track, audio_track, options, hold, log)
     track, titles = build(timeline, template, splines, groups, log)
     captions = [{"item": i, "track": track, "text": g["raw"], "pair": g.get("pair")} for i, g in zip(titles, groups)]
@@ -979,8 +984,8 @@ def remove_moves(comp_text, ours_only=False):
     return comp_text
 
 
-def add_move(comp_text, shift, start, length):
-    """Dodaje przed wyjściem Transform, który przesuwa napis w pionie o shift (część wysokości kadru)."""
+def before_output(comp_text, last, tools_text):
+    """Wpina węzły tuż przed MediaOut. tools_text(źródło) zwraca ich zapis, last to ostatni z nich."""
     a, b = tools_block(comp_text)
     tools = comp_text[a:b]
     outputs = [span for name, span in entries(tools, r"[\w.]+").items() if name.startswith("MediaOut")]
@@ -988,9 +993,15 @@ def add_move(comp_text, shift, start, length):
     if not source:
         raise CaptionError("Nie znalazłem wyjścia MediaOut w jednym z napisów.")
     c, d = outputs[0]
-    output = tools[c:d].replace('SourceOp = "%s"' % source, 'SourceOp = "%s"' % MOVE, 1)
+    output = tools[c:d].replace('SourceOp = "%s"' % source, 'SourceOp = "%s"' % last, 1)
+    return comp_text[:a] + "{" + tools_text(source) + tools[1:c] + output + tools[d:] + comp_text[b:]
+
+
+def add_move(comp_text, shift, start, length):
+    """Dodaje przed wyjściem Transform, który przesuwa napis w pionie o shift (część wysokości kadru)."""
     third = shift / 3.0
-    added = """
+    stop = read_stop_motion(comp_text)  # poklatkowość ma obejmować także ten ruch, więc zostaje na końcu
+    comp_text = before_output(remove_stop_motion(comp_text), MOVE, lambda source: """
 		%s = Transform {
 			Inputs = {
 				Center = Input { SourceOp = "%s", Source = "Position", },
@@ -1019,8 +1030,114 @@ def add_move(comp_text, shift, start, length):
 				[%.10g] = { 1, LH = { %.10g, 1.004 }, Flags = { LockedY = true } }
 			}
 		},""" % (MOVE, MOVE_PATH, source, MOVE_PATH, MOVE_CURVE, third, shift, -third, MOVE_CURVE,
-                start, start + 0.285 * length, start + length, start - 0.255 * length)
-    return comp_text[:a] + "{" + added + tools[1:c] + output + tools[d:] + comp_text[b:]
+                start, start + 0.285 * length, start + length, start - 0.255 * length))
+    return add_stop_motion(comp_text, *stop) if stop else comp_text
+
+
+# ------------------------------------------------------------- stop motion
+
+HOLD, JITTER = "StopKlatki", "StopDrganie"
+# klatki obrazu na sekundę, drganie (część kadru), przechył (stopnie)
+STOP_STRENGTH = {"soft": (15, 0.0008, 0.3), "classic": (10, 0.0012, 0.5), "strong": (7.5, 0.003, 1.5)}
+
+
+def add_stop_motion(comp_text, step, shake, tilt):
+    """Obraz stoi przez step klatek, a przy każdym przeskoku lekko drga i się przechyla."""
+    # Pokazujemy środek każdego odcinka, żeby słowa średnio się nie spóźniały.
+    held = "min(floor(time/%d)*%d+%d, comp.RenderEnd)" % (step, step, (step - 1) // 2)
+    beat = "floor(time/%d)" % step
+    center = "Point(0.5+%.10g*sin(%s*2.4), 0.5+%.10g*sin(%s*3.7+1))" % (shake, beat, shake, beat)
+    return before_output(remove_stop_motion(comp_text), JITTER, lambda source: """
+		%s = TimeStretcher {
+			Inputs = {
+				SourceTime = Input { Value = 0, Expression = "%s", },
+				InterpolateBetweenFrames = Input { Value = 0, },
+				Input = Input { SourceOp = "%s", Source = "Output", }
+			},
+			ViewInfo = OperatorInfo { Pos = { 275, 148.5 } },
+		},
+		%s = Transform {
+			Inputs = {
+				Center = Input { Value = { 0.5, 0.5 }, Expression = "%s", },
+				Angle = Input { Value = 0, Expression = "%.10g*sin(%s*4.4+2)", },
+				Input = Input { SourceOp = "%s", Source = "Output", }
+			},
+			ViewInfo = OperatorInfo { Pos = { 275, 181.5 } },
+		},""" % (HOLD, held, source, JITTER, center, tilt, beat, HOLD))
+
+
+def read_stop_motion(comp_text):
+    """(step, shake, tilt) efektu dodanego przez skrypt albo None."""
+    tools = comp_text[slice(*tools_block(comp_text))]
+    found = entries(tools, r"[\w.]+")
+    if HOLD not in found or JITTER not in found:
+        return None
+    step = re.search(r"floor\(time/(\d+)\)", tools[slice(*found[HOLD])])
+    jitter = tools[slice(*found[JITTER])]
+    shake = re.search(r"Point\(0\.5\+(%s)\*" % NUM, jitter)
+    tilt = re.search(r'Expression = "(%s)\*sin' % NUM, jitter)
+    if not (step and shake and tilt):
+        return None
+    return int(step.group(1)), float(shake.group(1)), float(tilt.group(1))
+
+
+def remove_stop_motion(comp_text):
+    for name in (JITTER, HOLD):
+        a, b = tools_block(comp_text)
+        tools = comp_text[a:b]
+        found = entries(tools, r"[\w.]+")
+        source = tool_source(tools[slice(*found[name])], "Input") if name in found else None
+        if source:
+            c, d = found[name]
+            tools = tools[:c] + re.sub(r"^\s*,", "", tools[d:])
+            comp_text = comp_text[:a] + tools.replace('SourceOp = "%s"' % name, 'SourceOp = "%s"' % source) + comp_text[b:]
+    return comp_text
+
+
+def stop_motion_settings(mode, fps):
+    rate, shake, tilt = STOP_STRENGTH[mode]
+    return max(2, int(round(fps / rate))), shake, tilt
+
+
+def selected_titles(timeline):
+    """Zaznaczone tytuły Text+, także wzorcowe."""
+    found = []
+    for item in timeline.GetSelectedClips() or []:
+        kind, track = (item.GetTrackTypeAndIndex() or [None, 0])[:2]
+        if kind == "video" and item.GetFusionCompCount() and item.GetFusionCompByIndex(1).GetToolList(False, "TextPlus"):
+            found.append({"item": item, "track": track})
+    return found
+
+
+def stop_motion_existing(project, timeline, mode, log=print):
+    """Ustawia stop motion w zaznaczonych tytułach, a bez zaznaczenia we wszystkich napisach."""
+    captions = selected_titles(timeline) or generated_captions(timeline)
+    if not captions:
+        raise CaptionError("Zaznacz tytuł Text+ albo wygeneruj najpierw napisy.")
+    if any(timeline.GetIsTrackLocked("video", c["track"]) for c in captions):
+        raise CaptionError("Ścieżka z zaznaczonym tytułem jest zablokowana.")
+    fps, playhead = timeline_fps(timeline), timeline.GetCurrentTimecode()
+    folder = tempfile.mkdtemp(prefix="lepsze-snap-captions-")
+    try:
+        jobs = []
+        for c in captions:
+            old = export_comp(c["item"], folder)
+            new = remove_stop_motion(old)
+            if mode != "none":
+                new = add_stop_motion(new, *stop_motion_settings(mode, fps))
+            if new != old:
+                jobs.append((c, new))
+        for n, (c, text) in enumerate(jobs):
+            log("Zmieniam napis %d z %d…" % (n + 1, len(jobs)))
+            replace_comp(c["item"], text, folder)
+        editable = refresh_titles(project, timeline, [c for c, _ in jobs], log)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        timeline.SetCurrentTimecode(playhead)
+    what = "wyłączyłem stop motion w" if mode == "none" else "dodałem stop motion do"
+    log("Gotowe: %s %d napisów.%s" % (
+        what, len(jobs), "" if editable else " Inspector pokaże ich ustawienia po ponownym otwarciu projektu."))
+    return len(jobs)
 
 
 def read_move(comp_text):
@@ -1212,7 +1329,7 @@ def show_window(resolve, fusion, bmd):
             ui.ComboBox({"ID": combo, "Weight": 0.92}),
             ui.Button({"ID": refresh, "Text": "↻", "ToolTip": "Odśwież", "MinimumSize": [34, 24], "Weight": 0.08})])
 
-    win = disp.AddWindow({"ID": loop.window, "WindowTitle": NAME, "Geometry": [500, 130, 500, 690]}, [
+    win = disp.AddWindow({"ID": loop.window, "WindowTitle": NAME, "Geometry": [500, 100, 500, 760]}, [
         ui.VGroup({"Spacing": 9}, [
             ui.Label({"Text": "<span style='color:%s'>Lepsze</span> Snap Captions" % ACCENT,
                       "StyleSheet": "font-size: 24px; color: #ffffff;", "Weight": 0}),
@@ -1239,12 +1356,16 @@ def show_window(resolve, fusion, bmd):
                 ui.SpinBox({"ID": "Lead", "Minimum": 0, "Maximum": 30, "Suffix": " kl.", "Weight": 0.65})),
             row("Ważne zdania", ui.ComboBox({"ID": "Important", "Weight": 0.65,
                                              "ToolTip": "Dwa napisy razem na ekranie, jeden nad drugim"})),
+            row("Stop motion", ui.ComboBox({"ID": "Stop", "Weight": 0.65,
+                                            "ToolTip": "Ruch przeskakuje co kilka klatek i lekko drga"})),
             line(),
             ui.Label({"ID": "Status", "Text": "", "WordWrap": True, "Weight": 1}),
             ui.Button({"ID": "Go", "Text": "GENERUJ NAPISY", "StyleSheet": MAIN_BUTTON,
                        "MinimumSize": [100, 40], "Default": True, "Weight": 0}),
             ui.Button({"ID": "Arrange", "Text": "Ułóż ważne zdania w obecnych napisach", "StyleSheet": BUTTON,
                        "ToolTip": "Bez generowania od nowa", "Weight": 0}),
+            ui.Button({"ID": "StopNow", "Text": "Ustaw stop motion (zaznaczone albo wszystkie)", "StyleSheet": BUTTON,
+                       "ToolTip": "„Bez efektu” wyłącza stop motion", "Weight": 0}),
             ui.Button({"ID": "Look", "Text": "Przenieś wygląd i efekty na wszystkie napisy", "StyleSheet": BUTTON,
                        "ToolTip": "Czcionka, kolor i efekty Fusion z napisu pod głowicą", "Weight": 0}),
         ])
@@ -1253,7 +1374,7 @@ def show_window(resolve, fusion, bmd):
     state = {"timeline": None, "styles": []}
     presets = load_presets()
     choices = {"language": ("Lang", LANGUAGES), "case": ("Case", CASES), "punctuation": ("Punctuation", PUNCTUATION),
-               "important": ("Important", IMPORTANT)}
+               "important": ("Important", IMPORTANT), "stop_motion": ("Stop", STOP_MOTION)}
 
     def log(text):
         items["Status"].Text = text
@@ -1390,6 +1511,8 @@ def show_window(resolve, fusion, bmd):
     win.On.Fill.Clicked = on_fill
     win.On.Go.Clicked = on_go
     win.On.Look.Clicked = on_existing("Look", lambda project, timeline: copy_look(project, timeline, log))
+    win.On.StopNow.Clicked = on_existing("StopNow", lambda project, timeline: stop_motion_existing(
+        project, timeline, read_options()["stop_motion"], log))
     win.On.Arrange.Clicked = on_existing("Arrange", lambda project, timeline: arrange_existing(
         project, timeline, items["Subs"].CurrentIndex + 1, read_options()["important"], log))
     win.Show()

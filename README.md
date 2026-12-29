@@ -62,6 +62,7 @@ Stary napis zostaje na ekranie, dopóki pierwsze słowo nowego nie jest wyraźni
 - **Wielkość liter** i **Usuń interpunkcję** zmieniają tekst tytułów, ale nie ścieżkę napisów. Znaki wewnątrz słów, np. „3,5”, zostają.
 - **Wypełniaj przerwy** trzyma napis na ekranie do następnego, jeśli przerwa w transkrypcji nie jest dłuższa niż **Maksymalnie**.
 - **Ważne zdania** pokazuje dwa napisy razem, jeden nad drugim (opis niżej). Domyślnie wyłączone.
+- **Stop motion** daje ruch poklatkowy (opis niżej). Domyślnie wyłączony.
 - **↻** wczytuje listy od nowa, także po przejściu na inną oś.
 
 ### Ważne zdania w dwóch liniach
@@ -75,6 +76,12 @@ Dwa kolejne napisy zostają razem na ekranie. Gdy wchodzi drugi, pierwszy odjeż
 Opcja działa przy generowaniu. Przycisk **Ułóż ważne zdania w obecnych napisach** robi to samo na gotowych napisach, bez zmiany ich tekstu i wyglądu. Końce zdań skrypt poznaje po interpunkcji w tytułach i na ścieżce napisów. Własny animowany węzeł Transform w takiej parze zostaje zastąpiony.
 
 Drugi napis z pary trafia na wyższą ścieżkę. Ruch to zwykły węzeł Transform o nazwie `UkladRuch`, więc można go poprawić na stronie Fusion.
+
+### Stop motion
+
+Napis stoi przez kilka klatek i przeskakuje, a przy każdym przeskoku lekko drga i się przechyla. Są trzy siły: **Delikatny** (15 obrazów na sekundę), **Klasyczny** (10) i **Mocny** (7,5).
+
+Opcja działa przy generowaniu. Przycisk **Ustaw stop motion** włącza, zmienia albo wyłącza efekt w zaznaczonych tytułach, a gdy nic nie zaznaczysz, we wszystkich wygenerowanych napisach. Możesz też ustawić go raz na tytule wzorcowym: napisy wygenerowane z tego stylu go przejmą. Na stronie Fusion to dwa węzły przed wyjściem: `StopKlatki` i `StopDrganie`.
 
 ### Wygląd wszystkich napisów naraz
 

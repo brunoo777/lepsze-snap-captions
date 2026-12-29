@@ -535,6 +535,22 @@ class Look(unittest.TestCase):
             self.run_copy("00:00:00:05", locked=True)
 
 
+class Selection(unittest.TestCase):
+    def test_only_selected_text_titles_are_taken(self):
+        class Item:
+            def __init__(self, kind, track, tools): self.kind, self.track, self.tools = kind, track, tools
+            def GetTrackTypeAndIndex(self): return [self.kind, self.track]
+            def GetFusionCompCount(self): return self.tools is not None
+            def GetFusionCompByIndex(self, i): return self
+            def GetToolList(self, selected, kind): return self.tools
+        title = Item("video", 3, {1: "Text+"})
+        t = FakeTimeline(30)
+        t.GetSelectedClips = lambda: [Item("audio", 1, None), Item("video", 1, None), Item("video", 1, {}), title]
+        self.assertEqual(lsc.selected_titles(t), [{"item": title, "track": 3}])
+        t.GetSelectedClips = lambda: None
+        self.assertEqual(lsc.selected_titles(t), [])
+
+
 class Important(unittest.TestCase):
     """Ważne zdania: dwa napisy razem na ekranie, górny odjeżdża w górę, dolny w dół."""
     COMP = """Composition {
@@ -647,6 +663,33 @@ class Important(unittest.TestCase):
         hand = self.COMP % (self.BY_HAND, "Transform1")
         self.assertEqual(lsc.remove_moves(hand, ours_only=True), hand)
         self.assertEqual("".join(lsc.remove_moves(hand).split()), "".join((self.COMP % ("", "Template")).split()))
+
+    def flat(self, text): return "".join(text.split())
+
+    def test_stop_motion_can_be_added_read_and_removed(self):
+        plain = self.COMP % ("", "Template")
+        stop = lsc.add_stop_motion(plain, 3, 0.002, 0.9)
+        self.assertEqual(lsc.read_stop_motion(stop), (3, 0.002, 0.9))
+        self.assertEqual(self.flat(lsc.remove_stop_motion(stop)), self.flat(plain))
+        self.assertEqual(lsc.remove_stop_motion(plain), plain)
+        self.assertEqual(self.flat(lsc.add_stop_motion(stop, 4, 0.1, 2)), self.flat(lsc.add_stop_motion(plain, 4, 0.1, 2)))
+
+    def test_stop_motion_stays_last_so_it_covers_the_move(self):
+        text = lsc.add_move(lsc.add_stop_motion(self.COMP % ("", "Template"), 3, 0.002, 0.9), 0.04, 25, 8)
+        tools = text[slice(*lsc.tools_block(text))]
+        found = lsc.entries(tools, r"[\w.]+")
+        chain, name = [], "MediaOut1"
+        while name in (lsc.JITTER, lsc.HOLD, lsc.MOVE, "MediaOut1"):
+            name = lsc.tool_source(tools[slice(*found[name])], "Input")
+            chain.append(name)
+        self.assertEqual(chain, [lsc.JITTER, lsc.HOLD, lsc.MOVE, "Glow"])
+        # Usuwanie ruchu nie rusza stop motion, także przy ruchach zrobionych ręcznie.
+        self.assertEqual(lsc.read_stop_motion(lsc.remove_moves(text)), (3, 0.002, 0.9))
+        self.assertIsNone(lsc.read_move(lsc.remove_moves(text)))
+
+    def test_stop_motion_step_follows_the_frame_rate(self):
+        steps = [[lsc.stop_motion_settings(m, fps)[0] for m in ("soft", "classic", "strong")] for fps in (24, 30, 60)]
+        self.assertEqual(steps, [[2, 2, 3], [2, 3, 4], [4, 6, 8]])
 
     def test_line_height_follows_the_font_and_the_frame(self):
         plain = self.COMP % ("", "Template")
@@ -897,6 +940,18 @@ class Window(unittest.TestCase):
         finally:
             lsc.arrange_existing = original
         self.assertEqual(used, [(1, "auto")])
+        used = []
+        original, lsc.stop_motion_existing = lsc.stop_motion_existing, lambda p, t, mode, log: used.append(mode)
+
+        def stop(items, on, calls):
+            on.StopNow.Clicked(None)
+            items["Stop"].CurrentIndex = 3
+            on.StopNow.Clicked(None)
+        try:
+            self.open([self.timeline()], stop)
+        finally:
+            lsc.stop_motion_existing = original
+        self.assertEqual(used, ["none", "strong"])
         with self.assertRaisesRegex(lsc.CaptionError, "Wybierz"):
             lsc.arrange_existing(None, None, 1, "none")
 
